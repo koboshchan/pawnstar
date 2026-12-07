@@ -14,7 +14,7 @@ Searchless transformer chess engine (`50.6M`-parameter bidirectional Pre-LN enco
 - `engine/` — CPU ONNX UCI engine with value-aware repetition/stalemate/mate-in-1 safeguards
 - `scripts/` — Calibrated Stockfish Elo ladder (`elo_test_stockfish.py`), cloud RL runner (`vm-rl-48h.sh`), and local DAgger launcher (`run-dagger-24h.ps1`)
 - `lichess/` — Docker Lichess bot deployment
-- `web/` — Browser ONNX Runtime Web client
+- `web/` — Browser client using ONNX Runtime Web
 
 ## Benchmarks (Stockfish 19 `UCI_LimitStrength`, `movetime=100ms`)
 

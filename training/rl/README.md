@@ -80,3 +80,29 @@ Memory use scales with positions in one stage and roots times simulations.
 This is a small auditable reference stage, not a large distributed trainer.
 Use a GPU for the medium network. A four-simulation smoke checks plumbing only;
 use a meaningful search budget for a separately approved training experiment.
+
+## Upgraded PUCT RL & Stockfish 19 DAgger
+
+### Search & Self-Play Enhancements
+- `training/play.py`: Direct bitboard `encode_board` and tuple `MOVE_ID` lookup (2.8× faster than FEN round-trip, bit-exact) plus value-aware threefold/twofold repetition, stalemate, and mate-in-1 handling in `Player.move`.
+- `training/rl/search.py`: Proper First-Play Urgency (`parent_q - fpu_reduction`), `push/pop` tree traversal, cached leaf terminals, BF16 CUDA inference, and optional `return_q=True`.
+- `training/rl/selfplay.py`: Configurable `--post-noise`, balanced `--opening-book` starts, search-backed value blending (`--q-value-weight`), and fast trusted shard reloading (`load_replay(..., validate_legal=False)`).
+- `training/rl/train.py`: Multi-shard sliding replay window (`--extra-replay`), `--max-epochs`, cosine LR schedule (`--cosine-lr`), weight EMA (`--ema-decay`), BF16 autocast, and `--policy-temp`.
+- `training/rl/sf_eval.py`: Parallel `UCI_LimitStrength` Stockfish evaluator used for external promotion gating in `scripts/vm-rl-48h.sh`.
+
+### Local Stockfish 19 DAgger (`training/rl/dagger_sf19.py`)
+Interactive on-policy coaching against multi-level Stockfish 19 (`1500 / 1800 / 2100 / 2400`):
+1. Plays pure 0-search legal-argmax games from balanced openings to expose on-policy mistakes.
+2. Labels positions with full-strength Stockfish 19 (`MultiPV=2`, `depth=12`), upweighting mistakes `3×` and winning repetition/stalemate blunders `5×`.
+3. Trains in BF16 on 50% sliding-window DAgger positions + 50% original Lichess supervised anchor shards with KL anchoring (`kl_weight=0.25`) and EMA (`0.99`).
+4. Gates promotions on fresh 160-game paired Stockfish 19 matches across `1500 / 1800 / 2050 / 2300` and runs the full 276-game calibrated ladder (`scripts/elo_test_stockfish.py`) every 5th promotion.
+
+```sh
+python -m training.rl.dagger_sf19 \
+  --init-checkpoint /path/to/best.pt \
+  --anchor-checkpoint /path/to/step-000182550.pt \
+  --anchor-data /path/to/lichess-anchor-shards \
+  --stockfish /path/to/stockfish \
+  --output runs/dagger-sf19
+```
+

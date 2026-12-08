@@ -29,3 +29,12 @@ sample*/
 .env.*
 !.env.example
 /models/
+/runs/
+/stage.txt
+/medium-*.json
+/medium-*.ps1
+/smoke.ps1
+/setup.ps1
+/count-v2.py
+/benchmark_masks.py
+

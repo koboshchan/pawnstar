@@ -1,25 +1,68 @@
 """Searchless legal-move inference and minimal UCI protocol."""
 import argparse
+import math
 import sys
 import chess
 import numpy as np
 import torch
-from preprocess.core import encode, MOVE_ID
+from preprocess.core import MOVE_ID
 from training.model import PolicyValue, Config
 
+_MOVE_ID_WHITE = {}
+_MOVE_ID_BLACK = {}
+for _uci, _mid in MOVE_ID.items():
+    _m = chess.Move.from_uci(_uci)
+    _MOVE_ID_WHITE[(_m.from_square, _m.to_square, _m.promotion)] = _mid
+    _MOVE_ID_BLACK[(_m.from_square ^ 56, _m.to_square ^ 56, _m.promotion)] = _mid
+
+_PIECE_VALUES = {
+    chess.PAWN: 1,
+    chess.KNIGHT: 3,
+    chess.BISHOP: 3,
+    chess.ROOK: 5,
+    chess.QUEEN: 9,
+    chess.KING: 0,
+}
+
+
 def encode_board(board):
-    moves = list(board.legal_moves)
-    if not moves:
-        raise ValueError("No legal moves")
-    # Reuse the reference encoder, including literal EP and black mirroring.
-    tokens, _, _, _, _, _ = encode(board.fen(en_passant="fen"), moves[0].uci())
-    return tokens[:69]
+    """Bit-exact fast board encoder matching preprocess.core.encode[:69]."""
+    tokens = np.ones(69, dtype=np.uint8)
+    turn = board.turn
+    us = board.occupied_co[turn]
+    them = board.occupied_co[not turn]
+    xor = 56 if turn == chess.BLACK else 0
+    for pt, bb in (
+        (2, board.pawns),
+        (3, board.knights),
+        (4, board.bishops),
+        (5, board.rooks),
+        (6, board.queens),
+        (7, board.kings),
+    ):
+        u = bb & us
+        while u:
+            lsb = u & -u
+            tokens[(lsb.bit_length() - 1) ^ xor] = pt
+            u ^= lsb
+        t = bb & them
+        while t:
+            lsb = t & -t
+            tokens[(lsb.bit_length() - 1) ^ xor] = pt + 6
+            t ^= lsb
+    tokens[64] = 14 + int(board.has_kingside_castling_rights(turn))
+    tokens[65] = 14 + int(board.has_queenside_castling_rights(turn))
+    tokens[66] = 14 + int(board.has_kingside_castling_rights(not turn))
+    tokens[67] = 14 + int(board.has_queenside_castling_rights(not turn))
+    ep = board.ep_square
+    tokens[68] = 16 if ep is None else 17 + (ep & 7)
+    return tokens
+
 
 def legal_ids(board):
-    return [(move, MOVE_ID[(chess.Move(chess.square_mirror(move.from_square),
-            chess.square_mirror(move.to_square), move.promotion) if
-            board.turn == chess.BLACK else move).uci()])
-            for move in board.legal_moves]
+    lut = _MOVE_ID_BLACK if board.turn == chess.BLACK else _MOVE_ID_WHITE
+    return [(m, lut[(m.from_square, m.to_square, m.promotion)]) for m in board.legal_moves]
+
 
 class Player:
     def __init__(self, checkpoint, device="cpu"):
@@ -35,9 +78,56 @@ class Player:
         if not legal:
             return None
         tokens = torch.from_numpy(encode_board(board).astype(np.int64))[None].to(self.device)
-        logits, _ = self.model(tokens)
-        ids = torch.tensor([i for _, i in legal], device=self.device)
-        return legal[logits[0, ids].argmax().item()][0]
+        logits, value = self.model(tokens)
+        row = logits[0].float().cpu().numpy()
+        v = max(-20.0, min(20.0, float(value[0].item())))
+        win_prob = 1.0 / (1.0 + math.exp(-v))
+        us = board.turn
+        mat = sum(
+            _PIECE_VALUES[p.piece_type] if p.color == us else -_PIECE_VALUES[p.piece_type]
+            for p in board.piece_map().values()
+        )
+        winning = (win_prob >= 0.55) or (mat >= 2 and win_prob >= 0.45)
+        losing = (win_prob <= 0.30) and (mat <= -2)
+        best_move, best_score = None, -1e18
+        for move, mid in legal:
+            score = float(row[mid])
+            board.push(move)
+            try:
+                if board.is_checkmate():
+                    score += 1000.0
+                else:
+                    is_draw_now = (
+                        board.is_stalemate()
+                        or board.is_repetition(3)
+                        or board.can_claim_threefold_repetition()
+                        or board.is_fifty_moves()
+                        or board.can_claim_fifty_moves()
+                        or board.is_insufficient_material()
+                    )
+                    is_rep2 = (not is_draw_now) and board.is_repetition(2)
+                    if winning:
+                        if is_draw_now:
+                            score -= 25.0
+                        elif is_rep2:
+                            score -= 6.0
+                    elif losing:
+                        if is_draw_now:
+                            score += 8.0
+                        elif is_rep2:
+                            score += 1.5
+                    else:
+                        if is_draw_now:
+                            score -= 2.0
+                        elif is_rep2:
+                            score -= 0.75
+            finally:
+                board.pop()
+            if score > best_score:
+                best_score = score
+                best_move = move
+        return best_move
+
 
 def uci(player):
     board = chess.Board()
@@ -66,6 +156,7 @@ def uci(player):
         elif command == "quit":
             break
 
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("checkpoint")
@@ -78,6 +169,7 @@ def main():
         print(move.uci() if move else "0000")
     else:
         uci(player)
+
 
 if __name__ == "__main__":
     main()

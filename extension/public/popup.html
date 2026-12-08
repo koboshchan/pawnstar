@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Pawnstar · Chess.com Overlay</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="header">
+    <div class="brand">
+      <div class="logo" aria-hidden="true">♟</div>
+      <div>
+        <h1>pawnstar</h1>
+        <p class="subtitle">Chess.com Overlay · chess.kjt.lol</p>
+      </div>
+    </div>
+    <label class="switch" title="Enable overlay (Alt+P)">
+      <input type="checkbox" id="enabled" checked>
+      <span class="slider"></span>
+    </label>
+  </header>
+
+  <section class="status-card">
+    <div class="status-head">
+      <span class="status-dot" id="status-dot"></span>
+      <span class="status-title" id="status-title">Idle</span>
+      <span class="status-backend" id="status-backend"></span>
+    </div>
+    <div class="status-model" id="status-model">Model &amp; ORT WASM from chess.kjt.lol</div>
+    <div class="progress-wrap" id="progress-wrap" hidden>
+      <div class="progress-track"><div class="progress-fill" id="progress-fill"></div></div>
+      <div class="progress-label" id="progress-label"></div>
+    </div>
+  </section>
+
+  <section class="controls">
+    <div class="control-row">
+      <div>
+        <div class="control-title">Candidate arrows</div>
+        <div class="control-desc">Show top policy moves</div>
+      </div>
+      <div class="segmented" id="top-moves-group">
+        <button type="button" data-count="1" class="active">1</button>
+        <button type="button" data-count="2">2</button>
+        <button type="button" data-count="3">3</button>
+      </div>
+    </div>
+
+    <label class="control-row clickable">
+      <div>
+        <div class="control-title">Only on my turn</div>
+        <div class="control-desc">Hide arrows when opponent moves</div>
+      </div>
+      <input type="checkbox" id="onlyMyTurn">
+    </label>
+
+    <label class="control-row clickable">
+      <div>
+        <div class="control-title">Board HUD badge</div>
+        <div class="control-desc">Best move &amp; confidence pill</div>
+      </div>
+      <input type="checkbox" id="showHud" checked>
+    </label>
+
+    <label class="control-row clickable">
+      <div>
+        <div class="control-title">Win probability bar</div>
+        <div class="control-desc">Slim white/black bar beside board</div>
+      </div>
+      <input type="checkbox" id="showEvalBar" checked>
+    </label>
+
+    <div class="control-group">
+      <label class="control-row clickable">
+        <div>
+          <div class="control-title">Auto-move</div>
+          <div class="control-desc">Play best move on your turn</div>
+        </div>
+        <input type="checkbox" id="autoMove">
+      </label>
+      <div class="timing-row" id="automove-timing">
+        <label class="timing-field">
+          <span>Delay (ms)</span>
+          <input type="number" id="autoMoveDelayMs" min="0" max="10000" step="50" value="400">
+        </label>
+        <label class="timing-field">
+          <span>Randomizer ± (ms)</span>
+          <input type="number" id="autoMoveRandomizerMs" min="0" max="5000" step="50" value="150">
+        </label>
+      </div>
+      <div class="timing-preview" id="automove-preview">Effective delay: 250 – 550 ms</div>
+    </div>
+  </section>
+
+  <footer class="actions">
+    <button type="button" id="reload-btn" class="btn primary">Load / Reload</button>
+    <button type="button" id="clear-btn" class="btn secondary">Clear Cache</button>
+  </footer>
+  <div class="shortcut-hint">Press <kbd>Alt</kbd>+<kbd>P</kbd> on Chess.com to toggle overlay</div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

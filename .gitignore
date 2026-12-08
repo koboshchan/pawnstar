@@ -19,6 +19,14 @@ sample*/
 /web/node_modules/
 /web/dist/
 !/web/index.html
+/extension/node_modules/
+/extension/dist/
+/extension/*.zip
+*.crx
+*.pem
+.DS_Store
+!/extension/public/offscreen.html
+!/extension/public/popup.html
 
 /web/public/ort/
 /web/smoke.mjs

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 import chess
 import numpy as np
-from pawnstar_uci import tokens_for, policy_id, parse_position, choose_move
+from pawnstar_uci import tokens_for, policy_id, parse_position, choose_move, puct_choose_move
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -58,6 +58,54 @@ class Tests(unittest.TestCase):
         chosen = choose_move(board, logits, value_logit=4.0)
         board.push(chosen)
         self.assertTrue(board.is_checkmate())
+
+    def test_puct_finds_mate_and_preserves_board(self):
+        board = chess.Board("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1")
+        before = board.fen()
+        zeros = np.zeros(1968, dtype=np.float32)
+        move, win_prob, _ = puct_choose_move(board, lambda b: (zeros, 0.0), simulations=64)
+        self.assertEqual(board.fen(), before)
+        self.assertEqual(win_prob, 1.0)
+        board.push(move)
+        self.assertTrue(board.is_checkmate())
+
+    def test_puct_avoids_threefold_repetition_when_winning(self):
+        board = chess.Board("8/1R5p/8/k7/8/5B2/1PK3P1/7r w - - 0 36")
+        for uci in ("b7a7", "a5b4", "a7b7", "b4a5", "b7a7", "a5b4", "a7b7", "b4a5"):
+            board.push_uci(uci)
+        before = board.fen()
+        rep_id = policy_id(chess.Move.from_uci("b7a7"), False)
+
+        def evaluator(b):
+            logits = np.zeros(1968, dtype=np.float32)
+            if b.turn == chess.WHITE:
+                logits[rep_id] = 3.0
+                return logits, 3.0
+            return logits, -3.0
+
+        move, root_q, evals = puct_choose_move(board, evaluator, simulations=64)
+        self.assertEqual(board.fen(), before)
+        self.assertNotEqual(move.uci(), "b7a7")
+        self.assertGreater(root_q, 0.7)
+        self.assertGreater(evals, 1)
+
+    def test_puct_takes_repetition_draw_when_losing(self):
+        board = chess.Board("4k3/1R6/8/8/8/6q1/2K5/7r w - - 0 1")
+        for uci in ("b7b8", "e8e7", "b8b7", "e7e8", "b7b8", "e8e7", "b8b7", "e7e8"):
+            board.push_uci(uci)
+        before = board.fen()
+        alt_id = policy_id(chess.Move.from_uci("b7a7"), False)
+
+        def evaluator(b):
+            logits = np.zeros(1968, dtype=np.float32)
+            if b.turn == chess.WHITE:
+                logits[alt_id] = 2.0
+                return logits, -3.5
+            return logits, 3.5
+
+        move, _, _ = puct_choose_move(board, evaluator, simulations=64)
+        self.assertEqual(board.fen(), before)
+        self.assertEqual(move.uci(), "b7b8")
 
 
 if __name__ == "__main__":

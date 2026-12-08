@@ -1,11 +1,46 @@
 import * as ort from 'onnxruntime-web/webgpu';
+import {Chess} from 'chess.js';
+import vocabulary from './moves.json';
 import {encodeFen} from './encoding.js';
+import {puctSearch, DEFAULT_SIMULATIONS} from './puct.js';
 const mobile=/iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent||'') || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
 ort.env.wasm.numThreads=!mobile && globalThis.crossOriginIsolated
   ? Math.min(4,Math.max(1,navigator.hardwareConcurrency || 2)) : 1;
 ort.env.wasm.simd=true;
 ort.env.wasm.wasmPaths=new URL('../ort/1.31.1/', self.location.href).href;
 let session, backend, url;
+async function runTokens(tokens) {
+  const input=new ort.Tensor('int64',BigInt64Array.from(tokens,BigInt),[1,69]);
+  let outputs;
+  try {
+    try { outputs=await session.run({tokens:input}); }
+    catch (e) {
+      if (backend==='WASM') throw e;
+      await session.release();
+      const fallbackBytes=new Uint8Array(await (await fetch(url)).arrayBuffer());
+      session=await ort.InferenceSession.create(fallbackBytes,{executionProviders:['wasm'],graphOptimizationLevel:'basic'});
+      backend='WASM';
+      outputs=await session.run({tokens:input});
+    }
+    return {
+      policy: Float32Array.from(outputs.policy.data),
+      value: Number(outputs.value.data[0]),
+    };
+  } finally {
+    input.dispose();
+    if(outputs)for(const tensor of Object.values(outputs))tensor.dispose();
+  }
+}
+function buildGame(fen, moves) {
+  if (Array.isArray(moves) && moves.length > 0) {
+    try {
+      const g = new Chess();
+      for (const m of moves) g.move(m);
+      if (g.fen().split(' ')[0] === String(fen).split(' ')[0]) return g;
+    } catch {}
+  }
+  return new Chess(fen);
+}
 async function load(model, id) {
   const started=performance.now();
   let cache,cached;
@@ -49,25 +84,27 @@ self.onmessage=async ({data})=>{
     if (data.type==='load') {
       const timings=await load(data.url,data.id);
       self.postMessage({id:data.id,backend,ready:true,timings});
+    } else if (data.type==='search') {
+      const started=performance.now();
+      const game=buildGame(data.fen,data.moves);
+      const searchResult=await puctSearch(game,runTokens,vocabulary,{
+        simulations:data.simulations || DEFAULT_SIMULATIONS,
+        rootFen:data.fen,
+        topK:data.topK || 3,
+      });
+      self.postMessage({
+        id:data.id,
+        bestMove:searchResult.bestMove,
+        topMoves:searchResult.topMoves,
+        rootWinProb:searchResult.rootWinProb,
+        simulations:searchResult.simulations,
+        nodesEvaluated:searchResult.nodesEvaluated,
+        searchMs:Math.round(performance.now()-started),
+        backend,
+      });
     } else {
-      const input=new ort.Tensor('int64',BigInt64Array.from(encodeFen(data.fen),BigInt),[1,69]);
-      let outputs;
-      try {
-        try { outputs=await session.run({tokens:input}); }
-        catch (e) {
-          if (backend==='WASM') throw e;
-          await session.release();
-          const fallbackBytes=new Uint8Array(await (await fetch(url)).arrayBuffer());
-          session=await ort.InferenceSession.create(fallbackBytes,{executionProviders:['wasm'],graphOptimizationLevel:'basic'});
-          backend='WASM';
-          outputs=await session.run({tokens:input});
-        }
-        self.postMessage({id:data.id,policy:Array.from(outputs.policy.data),
-          value:Number(outputs.value.data[0]),backend});
-      } finally {
-        input.dispose();
-        if(outputs)for(const tensor of Object.values(outputs))tensor.dispose();
-      }
+      const out=await runTokens(encodeFen(data.fen));
+      self.postMessage({id:data.id,policy:Array.from(out.policy),value:out.value,backend});
     }
   } catch(e) {self.postMessage({id:data.id,error:e.message || String(e)});}
 };

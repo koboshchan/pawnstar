@@ -1,8 +1,7 @@
 import {Chess} from 'chess.js';
-import vocabulary from './moves.json';
-import {legalPolicy,choose} from './encoding.js';
 import './style.css';
 import {saveGame,restoreGame} from './state.js';
+const SEARCH_SIMULATIONS=32;
 const pieceUrls=import.meta.glob('./pieces/*.svg',{eager:true,query:'?url',import:'default'});
 const $=s=>document.querySelector(s);
 const game=new Chess();
@@ -93,12 +92,12 @@ async function bot(){
   if(!ready||pending||game.turn()===human||game.isGameOver())return;
   pending=true;const old=version;render();
   try{
-    const result=await rpc({type:'infer',fen:game.fen({forceEnpassantSquare:true})});
+    const result=await rpc({type:'search',fen:game.fen({forceEnpassantSquare:true}),moves:game.history(),simulations:SEARCH_SIMULATIONS});
     if(version!==old)return;
-    const value=1/(1+Math.exp(-result.value)),white=game.turn()==='w'?value:1-value;
+    const value=result.rootWinProb,white=game.turn()==='w'?value:1-value;
     $('#eval-fill').style.height=(white*100)+'%';$('#eval-label').textContent=Math.round(white*100)+'%';
-    $('#backend').textContent=result.backend+' · quantized';
-    const move=choose(legalPolicy(game,vocabulary),result.policy,0.2);
+    $('#backend').textContent=result.backend+' · '+SEARCH_SIMULATIONS+'-sim PUCT';
+    const move=result.bestMove;
     if(move)game.move({from:move.from,to:move.to,...(move.promotion?{promotion:move.promotion}:{})});
   }catch(e){ready=false;$('#backend').textContent='Inference failed';$('#status').textContent=e.message;}
   finally{pending=false;if(ready)render();}
@@ -111,10 +110,10 @@ async function loadNetwork(){
   $('#backend').setAttribute('aria-live','polite');
   render();
   try{
-    const url=new URL('./models/pawnstar-medium-105000-de2b04520496-int8.onnx',location.href);
+    const url=new URL('./models/pawnstar-stage013-31bd51960530-int8.onnx',location.href);
     const result=await rpc({type:'load',url:url.href});
     console.info('Pawnstar model timing',result.timings);window.pawnstarLoadTimings=result.timings;
-    ready=true;$('#backend').textContent=result.backend+' · quantized';
+    ready=true;$('#backend').textContent=result.backend+' · '+SEARCH_SIMULATIONS+'-sim PUCT';
   }catch(e){$('#backend').textContent='Network unavailable';$('#status').textContent=e.message;}
   finally{pending=false;$('#model-loading').hidden=true;if(ready){render();bot();}}
 }

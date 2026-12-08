@@ -1,7 +1,12 @@
 import * as ort from 'onnxruntime-web/webgpu';
 import { Chess } from 'chess.js';
-import { encodeFen, legalPolicy } from '../../web/src/encoding.js';
 import vocabulary from '../../web/src/moves.json';
+import {
+  puctSearch,
+  DEFAULT_SIMULATIONS,
+  DEFAULT_CPUCT,
+  DEFAULT_FPU_REDUCTION,
+} from '../../web/src/puct.js';
 import {
   discoverLatestModelUrl,
   extractModelName,
@@ -135,34 +140,40 @@ function parseChessPosition(rawFen) {
   }
 }
 
-function rankMoves(legal, logits, topK = 3) {
-  if (!legal.length) return [];
-  let maxLogit = -Infinity;
-  for (const entry of legal) {
-    const v = logits[entry.id];
-    if (v > maxLogit) maxLogit = v;
+async function runTokens(tokens) {
+  const input = new ort.Tensor('int64', BigInt64Array.from(tokens, BigInt), [1, 69]);
+  let outputs = null;
+  try {
+    try {
+      outputs = await session.run({ tokens: input });
+    } catch (err) {
+      if (backend === 'WASM') throw err;
+      // Fall back to pure WASM if a WebGPU operator fails at runtime.
+      await session.release();
+      const { bytes } = await fetchModel(loadedModelUrl);
+      session = await ort.InferenceSession.create(bytes, {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'basic',
+        logSeverityLevel: 3,
+      });
+      backend = 'WASM';
+      outputs = await session.run({ tokens: input });
+    }
+    return {
+      policy: Float32Array.from(outputs.policy.data),
+      value: Number(outputs.value.data[0]),
+    };
+  } finally {
+    input.dispose();
+    if (outputs) {
+      for (const tensor of Object.values(outputs)) {
+        tensor.dispose();
+      }
+    }
   }
-  let sumExp = 0;
-  const scored = legal.map((entry) => {
-    const logit = logits[entry.id];
-    const w = Math.exp(logit - maxLogit);
-    sumExp += w;
-    return { move: entry.move, logit, w };
-  });
-
-  scored.sort((a, b) => b.logit - a.logit);
-  return scored.slice(0, topK).map(({ move, logit, w }) => ({
-    from: move.from,
-    to: move.to,
-    promotion: move.promotion || null,
-    uci: `${move.from}${move.to}${move.promotion || ''}`,
-    san: move.san,
-    prob: sumExp > 0 ? w / sumExp : 0,
-    logit,
-  }));
 }
 
-async function analyzePosition(rawFen, topK = 3) {
+async function analyzePosition(rawFen, topK = 3, simulations = DEFAULT_SIMULATIONS) {
   if (!session) throw new Error('Engine not loaded');
   const started = performance.now();
   const { game, literalFen } = parseChessPosition(rawFen);
@@ -183,60 +194,37 @@ async function analyzePosition(rawFen, topK = 3) {
       topMoves: [],
       whiteWinProb: game.isCheckmate() ? (game.turn() === 'w' ? 0 : 1) : 0.5,
       sideWinProb: game.isCheckmate() ? 0 : 0.5,
+      simulations,
       backend,
       inferenceMs: 0,
     };
   }
 
-  // Preserve literal en passant square when encoding tokens for Pawnstar.
-  const inputTokens = encodeFen(literalFen);
-  const input = new ort.Tensor('int64', BigInt64Array.from(inputTokens, BigInt), [1, 69]);
-  let outputs = null;
+  const searchResult = await puctSearch(game, runTokens, vocabulary, {
+    simulations,
+    cPuct: DEFAULT_CPUCT,
+    fpuReduction: DEFAULT_FPU_REDUCTION,
+    rootFen: literalFen,
+    topK: Math.max(1, Math.min(5, topK)),
+  });
 
-  try {
-    try {
-      outputs = await session.run({ tokens: input });
-    } catch (err) {
-      if (backend === 'WASM') throw err;
-      // Fall back to pure WASM if a WebGPU operator fails at runtime.
-      await session.release();
-      const { bytes } = await fetchModel(loadedModelUrl);
-      session = await ort.InferenceSession.create(bytes, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'basic',
-        logSeverityLevel: 3,
-      });
-      backend = 'WASM';
-      outputs = await session.run({ tokens: input });
-    }
+  const topMoves = searchResult.topMoves.map(({ move: _move, ...rest }) => rest);
+  const sideWinProb = searchResult.rootWinProb;
+  const whiteWinProb = game.turn() === 'w' ? sideWinProb : 1 - sideWinProb;
 
-    const policy = outputs.policy.data;
-    const rawValue = Number(outputs.value.data[0]);
-    const sideWinProb = 1 / (1 + Math.exp(-rawValue));
-    const whiteWinProb = game.turn() === 'w' ? sideWinProb : 1 - sideWinProb;
-
-    const legal = legalPolicy(game, vocabulary);
-    const topMoves = rankMoves(legal, policy, Math.max(1, Math.min(5, topK)));
-
-    return {
-      fen: literalFen,
-      turn: game.turn(),
-      gameOver: false,
-      bestMove: topMoves[0] || null,
-      topMoves,
-      whiteWinProb,
-      sideWinProb,
-      backend,
-      inferenceMs: Math.round(performance.now() - started),
-    };
-  } finally {
-    input.dispose();
-    if (outputs) {
-      for (const tensor of Object.values(outputs)) {
-        tensor.dispose();
-      }
-    }
-  }
+  return {
+    fen: literalFen,
+    turn: game.turn(),
+    gameOver: false,
+    bestMove: topMoves[0] || null,
+    topMoves,
+    whiteWinProb,
+    sideWinProb,
+    simulations: searchResult.simulations,
+    nodesEvaluated: searchResult.nodesEvaluated,
+    backend,
+    inferenceMs: Math.round(performance.now() - started),
+  };
 }
 
 self.onmessage = async ({ data }) => {

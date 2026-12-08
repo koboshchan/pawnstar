@@ -1,6 +1,6 @@
 export const RESOURCE_ORIGIN = 'https://chess.kjt.lol';
 export const FALLBACK_MODEL_URL =
-  `${RESOURCE_ORIGIN}/models/pawnstar-medium-v3-100000-65a0e497225a-int8.onnx`;
+  `${RESOURCE_ORIGIN}/models/pawnstar-stage013-31bd51960530-int8.onnx`;
 export const ORT_VERSION = '1.31.1';
 export const ORT_WASM_DIR = `${RESOURCE_ORIGIN}/ort/${ORT_VERSION}/`;
 export const ORT_WASM_URL =

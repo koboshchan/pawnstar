@@ -51,7 +51,7 @@ function renderStatus(status) {
   }
 
   if (status.state === 'ready') {
-    title.textContent = 'Ready · Local Inference';
+    title.textContent = 'Ready · 32-sim PUCT';
     progWrap.hidden = true;
     reloadBtn.disabled = false;
   } else if (status.state === 'loading') {

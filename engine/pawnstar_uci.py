@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Pawnstar ONNX UCI engine, orthodox chess only."""
+"""Pawnstar UCI engine (PyTorch CUDA/CPU or ONNX Runtime) with optional PUCT search.
+
+Orthodox chess only. Self-contained serving module (zero training.rl imports).
+"""
 import math
 import os
 import sys
@@ -8,7 +11,6 @@ from pathlib import Path
 
 import chess
 import numpy as np
-import onnxruntime as ort
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from preprocess.core import MOVE_ID
@@ -22,28 +24,47 @@ _PIECE_VALUES = {
     chess.KING: 0,
 }
 
+# Fast lookup table for canonical move IDs keyed by (from_sq, to_sq, promotion)
+_MOVE_ID_BY_TUPLE = {}
+for _uci, _mid in MOVE_ID.items():
+    _m = chess.Move.from_uci(_uci)
+    _MOVE_ID_BY_TUPLE[(_m.from_square, _m.to_square, _m.promotion)] = _mid
+
+_UNSET = object()
+
 
 def tokens_for(board):
     canonical = board.mirror() if board.turn == chess.BLACK else board
     t = np.ones((1, 69), dtype=np.int64)
-    for sq, piece in canonical.piece_map().items():
-        t[0, sq] = 1 + piece.piece_type + (0 if piece.color else 6)
-    for i, right in enumerate((
-        canonical.has_kingside_castling_rights(chess.WHITE),
-        canonical.has_queenside_castling_rights(chess.WHITE),
-        canonical.has_kingside_castling_rights(chess.BLACK),
-        canonical.has_queenside_castling_rights(chess.BLACK),
-    )):
-        t[0, 64+i] = 14 + int(right)
-    t[0, 68] = 16 if canonical.ep_square is None else 17 + chess.square_file(canonical.ep_square)
+    for color, offset in ((chess.WHITE, 1), (chess.BLACK, 7)):
+        occ = canonical.occupied_co[color]
+        for pt, bb in (
+            (1, canonical.pawns & occ),
+            (2, canonical.knights & occ),
+            (3, canonical.bishops & occ),
+            (4, canonical.rooks & occ),
+            (5, canonical.queens & occ),
+            (6, canonical.kings & occ),
+        ):
+            val = offset + pt
+            while bb:
+                lsb = bb & -bb
+                t[0, lsb.bit_length() - 1] = val
+                bb ^= lsb
+    cr = canonical.castling_rights
+    t[0, 64] = 15 if (cr & chess.BB_H1) else 14
+    t[0, 65] = 15 if (cr & chess.BB_A1) else 14
+    t[0, 66] = 15 if (cr & chess.BB_H8) else 14
+    t[0, 67] = 15 if (cr & chess.BB_A8) else 14
+    ep = canonical.ep_square
+    t[0, 68] = 16 if ep is None else 17 + (ep & 7)
     return t
 
 
 def policy_id(move, black):
     if black:
-        move = chess.Move(chess.square_mirror(move.from_square),
-                          chess.square_mirror(move.to_square), move.promotion)
-    return MOVE_ID[move.uci()]
+        return _MOVE_ID_BY_TUPLE[(move.from_square ^ 56, move.to_square ^ 56, move.promotion)]
+    return _MOVE_ID_BY_TUPLE[(move.from_square, move.to_square, move.promotion)]
 
 
 def parse_position(command):
@@ -73,17 +94,23 @@ def material_diff(board):
     return diff
 
 
+def _sigmoid(x):
+    v = max(-20.0, min(20.0, float(x)))
+    return 1.0 / (1.0 + math.exp(-v))
+
+
+def _winprob_to_cp(win_prob):
+    p = max(1e-4, min(1.0 - 1e-4, float(win_prob)))
+    return int(round(111.7 * math.log(p / (1.0 - p))))
+
+
 def choose_move(board, logits, value_logit=None):
-    """Select legal move with value-aware repetition, stalemate, and mate-in-1 handling."""
+    """Select legal move (0-search) with value-aware repetition, stalemate, and mate-in-1 handling."""
     legal = list(board.legal_moves)
     if not legal:
         return None
     is_black = board.turn == chess.BLACK
-    if value_logit is None:
-        win_prob = 0.5
-    else:
-        v = max(-20.0, min(20.0, float(value_logit)))
-        win_prob = 1.0 / (1.0 + math.exp(-v))
+    win_prob = 0.5 if value_logit is None else _sigmoid(value_logit)
     mat = material_diff(board)
     winning = (win_prob >= 0.55) or (mat >= 2 and win_prob >= 0.45)
     losing = (win_prob <= 0.30) and (mat <= -2)
@@ -128,28 +155,246 @@ def choose_move(board, logits, value_logit=None):
     return best_move
 
 
+class _PuctNode:
+    __slots__ = ("prior", "visits", "total", "children", "term")
+
+    def __init__(self, prior=1.0):
+        self.prior = float(prior)
+        self.visits = 0
+        self.total = 0.0
+        self.children = None
+        self.term = _UNSET
+
+    def select(self, c_puct, fpu_reduction):
+        parent_q = self.total / self.visits if self.visits else 0.5
+        fpu = max(0.0, parent_q - fpu_reduction) if fpu_reduction is not None else 0.5
+        scale = math.sqrt(max(1, self.visits))
+        best_move, best_child, best_score = None, None, -1e9
+        for move, child in self.children.items():
+            v = child.visits
+            q = (1.0 - child.total / v) if v else fpu
+            if v and child.term is not _UNSET and child.term is not None:
+                sc = q
+            else:
+                sc = q + c_puct * child.prior * scale / (1 + v)
+            if sc > best_score:
+                best_score = sc
+                best_move = move
+                best_child = child
+        return best_move, best_child
+
+
+def _terminal_value(board):
+    outcome = board.outcome(claim_draw=True)
+    if outcome is None:
+        return None
+    return 0.5 if outcome.winner is None else float(outcome.winner == board.turn)
+
+
+def _expand(node, board, logits):
+    legal = list(board.legal_moves)
+    if not legal:
+        node.children = {}
+        return
+    is_black = board.turn == chess.BLACK
+    ids = [policy_id(m, is_black) for m in legal]
+    x = np.asarray(logits, dtype=np.float64)[ids]
+    x = x - x.max()
+    priors = np.exp(x)
+    s = priors.sum()
+    if s > 0.0:
+        priors /= s
+    else:
+        priors = np.full(len(legal), 1.0 / len(legal), dtype=np.float64)
+    node.children = {m: _PuctNode(float(p)) for m, p in zip(legal, priors)}
+
+
+def _backup(path, value):
+    for node in reversed(path):
+        node.visits += 1
+        node.total += value
+        value = 1.0 - value
+
+
+def puct_choose_move(board, evaluate, simulations=64, c_puct=1.5, fpu_reduction=0.10):
+    """Self-contained PUCT search matching Pawnstar's benchmarked search.
+
+    Returns (best_move, root_win_prob, eval_count).
+    """
+    legal = list(board.legal_moves)
+    if not legal:
+        return None, 0.5, 0
+    if len(legal) == 1:
+        return legal[0], 0.5, 0
+
+    # Immediate mate-in-1 safeguard: never miss forced mate regardless of policy prior.
+    for move in legal:
+        board.push(move)
+        try:
+            if board.is_checkmate():
+                return move, 1.0, 0
+        finally:
+            board.pop()
+
+    logits, value_logit = evaluate(board)
+    eval_count = 1
+    raw_win_prob = 0.5 if value_logit is None else _sigmoid(value_logit)
+
+    root = _PuctNode(1.0)
+    _expand(root, board, logits)
+    root.visits = 1
+    root.total = raw_win_prob
+
+    for _ in range(simulations):
+        node = root
+        path = [root]
+        pushed = 0
+        try:
+            while node.children:
+                move, node = node.select(c_puct, fpu_reduction)
+                board.push(move)
+                pushed += 1
+                path.append(node)
+            term = node.term
+            if term is _UNSET:
+                term = _terminal_value(board)
+                node.term = term
+            if term is not None:
+                _backup(path, term)
+            else:
+                leaf_logits, leaf_val = evaluate(board)
+                eval_count += 1
+                _expand(node, board, leaf_logits)
+                _backup(path, 0.5 if leaf_val is None else _sigmoid(leaf_val))
+        finally:
+            for _k in range(pushed):
+                board.pop()
+
+    root_q = root.total / root.visits if root.visits else raw_win_prob
+    fallback_q = max(0.0, root_q - (fpu_reduction or 0.0))
+
+    def _rank_key(item):
+        move, child = item
+        q = (1.0 - child.total / child.visits) if child.visits else fallback_q
+        # If clearly winning, avoid immediate solved draws when a winning move exists.
+        draw_penalty = 1 if (root_q >= 0.60 and child.term == 0.5) else 0
+        return (-draw_penalty, child.visits, q, child.prior)
+
+    best_move, _ = max(root.children.items(), key=_rank_key)
+    return best_move, root_q, eval_count
+
+
+class _TorchBackend:
+    def __init__(self, model_path, device_pref="auto", threads=2):
+        import torch
+        from training.model import Config, PolicyValue
+
+        self.torch = torch
+        if device_pref == "auto":
+            dev = "cuda" if torch.cuda.is_available() else "cpu"
+        else:
+            dev = device_pref
+        if dev == "cuda" and not torch.cuda.is_available():
+            dev = "cpu"
+        self.device = torch.device(dev)
+        if self.device.type == "cpu":
+            torch.set_num_threads(max(1, int(threads)))
+        self.use_amp = self.device.type == "cuda"
+
+        ckpt = torch.load(model_path, map_location="cpu", weights_only=True)
+        self.model = PolicyValue(Config(**ckpt["config"])).to(self.device).eval()
+        self.model.load_state_dict(ckpt.get("ema", ckpt["model"]))
+        # Warm up CUDA kernels once at engine startup so move 1 is fast.
+        dummy = torch.ones((1, 69), dtype=torch.long, device=self.device)
+        with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.use_amp):
+            self.model(dummy)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        self.provider_desc = f"torch:{self.device.type}" + ("-bf16" if self.use_amp else "-fp32")
+
+    def evaluate(self, board):
+        torch = self.torch
+        tokens = torch.from_numpy(tokens_for(board)).to(self.device, non_blocking=False)
+        with torch.inference_mode(), torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.use_amp):
+            logits, value = self.model(tokens)
+        return logits[0].float().cpu().numpy(), float(value.reshape(-1)[0].float().cpu().item())
+
+
+class _OnnxBackend:
+    def __init__(self, model_path, device_pref="auto", threads=2):
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = int(threads)
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        avail = ort.get_available_providers()
+        if device_pref in ("auto", "cuda") and "CUDAExecutionProvider" in avail:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        else:
+            providers = ["CPUExecutionProvider"]
+        self.session = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+        out_names = [o.name for o in self.session.get_outputs()]
+        self.has_value = "value" in out_names
+        self.run_outputs = ["policy", "value"] if self.has_value else ["policy"]
+        self.provider_desc = ",".join(self.session.get_providers())
+
+    def evaluate(self, board):
+        outs = self.session.run(self.run_outputs, {"tokens": tokens_for(board)})
+        logits = outs[0].reshape(-1)
+        val = float(outs[1].reshape(-1)[0]) if self.has_value else None
+        return logits, val
+
+
+def load_backend(model_path, device_pref="auto", threads=2):
+    if str(model_path).lower().endswith(".pt"):
+        return _TorchBackend(model_path, device_pref=device_pref, threads=threads)
+    return _OnnxBackend(model_path, device_pref=device_pref, threads=threads)
+
+
 def main():
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = int(os.environ.get("PAWNSTAR_THREADS", "2"))
-    opts.inter_op_num_threads = 1
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    threads = int(os.environ.get("PAWNSTAR_THREADS", "2"))
+    device_pref = os.environ.get("PAWNSTAR_DEVICE", "auto").strip().lower()
+    simulations = int(os.environ.get("PAWNSTAR_SIMS", "0"))
+    c_puct = float(os.environ.get("PAWNSTAR_CPUCT", "1.5"))
+    fpu_reduction = float(os.environ.get("PAWNSTAR_FPU", "0.10"))
     model = os.environ.get("PAWNSTAR_MODEL", str(Path(__file__).resolve().parents[1] / "models" / "medium.onnx"))
+
     start = time.perf_counter()
-    session = ort.InferenceSession(model, sess_options=opts, providers=["CPUExecutionProvider"])
-    out_names = [o.name for o in session.get_outputs()]
-    has_value = "value" in out_names
-    run_outputs = ["policy", "value"] if has_value else ["policy"]
-    print(f"model_init_ms={(time.perf_counter()-start)*1000:.1f} providers={session.get_providers()} outputs={run_outputs}", file=sys.stderr, flush=True)
+    backend = load_backend(model, device_pref=device_pref, threads=threads)
+    init_ms = (time.perf_counter() - start) * 1000
+    print(
+        f"model_init_ms={init_ms:.1f} backend={backend.provider_desc} sims={simulations} fpu={fpu_reduction}",
+        file=sys.stderr,
+        flush=True,
+    )
+
     board = chess.Board()
     for line in sys.stdin:
         command = line.strip()
         try:
             if command == "uci":
-                print("id name Pawnstar medium int8\nid author koboshchan\nuciok", flush=True)
+                name = f"Pawnstar PUCT-{simulations}" if simulations > 0 else "Pawnstar medium"
+                print(
+                    f"id name {name}\n"
+                    f"id author koboshchan\n"
+                    f"option name Simulations type spin default {simulations} min 0 max 1024\n"
+                    f"uciok",
+                    flush=True,
+                )
             elif command == "isready":
                 print("readyok", flush=True)
             elif command == "ucinewgame":
                 board = chess.Board()
+            elif command.startswith("setoption "):
+                parts = command.split()
+                if "name" in parts and "value" in parts:
+                    ni = parts.index("name") + 1
+                    vi = parts.index("value")
+                    opt_name = " ".join(parts[ni:vi]).strip().lower()
+                    opt_val = " ".join(parts[vi+1:]).strip()
+                    if opt_name == "simulations":
+                        simulations = max(0, int(opt_val))
             elif command.startswith("position "):
                 board = parse_position(command)
             elif command.startswith("go"):
@@ -157,12 +402,26 @@ def main():
                 if not any(board.legal_moves):
                     print("bestmove 0000", flush=True)
                     continue
-                outs = session.run(run_outputs, {"tokens": tokens_for(board)})
-                logits = outs[0].reshape(-1)
-                value_logit = float(outs[1].reshape(-1)[0]) if has_value else None
-                move = choose_move(board, logits, value_logit)
-                elapsed = (time.perf_counter() - start)*1000
-                print(f"move_ms={elapsed:.1f}", file=sys.stderr, flush=True)
+                if simulations > 0:
+                    move, win_prob, evals = puct_choose_move(
+                        board,
+                        backend.evaluate,
+                        simulations=simulations,
+                        c_puct=c_puct,
+                        fpu_reduction=fpu_reduction,
+                    )
+                    elapsed_ms = (time.perf_counter() - start) * 1000
+                    if move is not None:
+                        cp = _winprob_to_cp(win_prob)
+                        print(
+                            f"info score cp {cp} nodes {evals} time {int(elapsed_ms)} pv {move.uci()}",
+                            flush=True,
+                        )
+                else:
+                    logits, value_logit = backend.evaluate(board)
+                    move = choose_move(board, logits, value_logit)
+                    elapsed_ms = (time.perf_counter() - start) * 1000
+                print(f"move_ms={elapsed_ms:.1f}", file=sys.stderr, flush=True)
                 print("bestmove " + (move.uci() if move else "0000"), flush=True)
             elif command == "quit":
                 return

@@ -6,6 +6,7 @@ then computes a Maximum-Likelihood Elo rating with bootstrap 95% CI.
 """
 import argparse
 import concurrent.futures
+import gc
 import json
 import math
 import sys
@@ -18,7 +19,7 @@ import numpy as np
 import torch
 
 # Make pawnstar-train + rl_v2 encoder importable
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, r"F:\pawnstar\pawnstar-train")
 from preprocess.core import MOVE_ID
 from training.model import Config, PolicyValue
 
@@ -241,15 +242,35 @@ def play_sf_level(player: FastPlayer, sf_exe: str, sf_elo: int, pairs: int, seed
         colors.append(chess.BLACK)
 
     engines = []
+    gc.collect()
     for _ in range(workers):
-        eng = chess.engine.SimpleEngine.popen_uci(sf_exe)
-        eng.configure({
-            "Threads": 1,
-            "Hash": 16,
-            "UCI_LimitStrength": True,
-            "UCI_Elo": sf_elo,
-        })
+        eng = None
+        last_err = None
+        for attempt in range(5):
+            try:
+                eng = chess.engine.SimpleEngine.popen_uci(sf_exe, timeout=60.0)
+                eng.configure({
+                    "Threads": 1,
+                    "Hash": 16,
+                    "UCI_LimitStrength": True,
+                    "UCI_Elo": sf_elo,
+                })
+                break
+            except Exception as exc:
+                last_err = exc
+                gc.collect()
+                time.sleep(1.5 + 1.5 * attempt)
+        if eng is None:
+            if len(engines) >= max(4, workers // 2):
+                break
+            for e in engines:
+                try:
+                    e.quit()
+                except Exception:
+                    pass
+            raise last_err
         engines.append(eng)
+    workers = len(engines)
 
     limit = chess.engine.Limit(time=movetime)
     try:

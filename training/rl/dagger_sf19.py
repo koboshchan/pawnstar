@@ -14,6 +14,7 @@ import argparse
 import concurrent.futures
 from copy import deepcopy
 from dataclasses import asdict
+import gc
 import json
 import math
 import os
@@ -29,7 +30,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, r"F:\pawnstar\pawnstar-train")
 from preprocess.core import MOVE_ID
 from training.model import Config, PolicyValue
 
@@ -184,7 +185,7 @@ def sample_opening_boards(n_pairs: int, seed: int, opening_fens=None, book_frac:
     return boards
 
 
-def open_sf_engine(sf_path: str, options: dict, timeout: float = 60.0, retries: int = 3):
+def open_sf_engine(sf_path: str, options: dict, timeout: float = 60.0, retries: int = 5):
     last_err = None
     for attempt in range(retries):
         try:
@@ -193,8 +194,29 @@ def open_sf_engine(sf_path: str, options: dict, timeout: float = 60.0, retries: 
             return eng
         except Exception as exc:
             last_err = exc
-            time.sleep(1.0 + attempt)
+            gc.collect()
+            time.sleep(1.5 + 1.5 * attempt)
     raise last_err
+
+
+def open_sf_pool(sf_path: str, options: dict, count: int, min_workers: int = 4):
+    """Open Stockfish engines sequentially to avoid commit-limit spikes on Windows."""
+    gc.collect()
+    engines = []
+    min_needed = min(count, max(1, min_workers))
+    for _ in range(count):
+        try:
+            engines.append(open_sf_engine(sf_path, options))
+        except Exception:
+            if len(engines) >= min_needed:
+                break
+            for eng in engines:
+                try:
+                    eng.quit()
+                except Exception:
+                    pass
+            raise
+    return engines
 
 
 def play_games_vs_sf(
@@ -228,13 +250,14 @@ def play_games_vs_sf(
             game_plies.append(0)
 
     recorded = []  # (fen, bot_move_id, rep_draw)
-    engines = []
-    for _ in range(workers):
-        eng = open_sf_engine(
-            sf_path,
-            {"Threads": 1, "Hash": 16, "UCI_LimitStrength": True, "UCI_Elo": int(levels[0])},
-        )
-        engines.append((eng, int(levels[0])))
+    raw_engines = open_sf_pool(
+        sf_path,
+        {"Threads": 1, "Hash": 16, "UCI_LimitStrength": True, "UCI_Elo": int(levels[0])},
+        workers,
+        min_workers=max(4, workers // 2),
+    )
+    engines = [(eng, int(levels[0])) for eng in raw_engines]
+    workers = len(engines)
 
     limit = chess.engine.Limit(time=movetime)
 
@@ -367,72 +390,80 @@ def coach_positions_with_sf19(
         if len(selected) >= max_positions:
             break
 
-    chunks = [[] for _ in range(workers)]
+    engines = open_sf_pool(
+        sf_path,
+        {"Threads": 1, "Hash": 16, "UCI_LimitStrength": False},
+        workers,
+        min_workers=max(4, workers // 2),
+    )
+    active_workers = len(engines)
+    chunks = [[] for _ in range(active_workers)]
     for k, item in enumerate(selected):
-        chunks[k % workers].append(item)
+        chunks[k % active_workers].append(item)
 
     limit = chess.engine.Limit(depth=coach_depth, time=coach_time)
 
-    def label_worker(items):
+    def label_worker(eng, items):
         if not items:
             return []
-        eng = open_sf_engine(sf_path, {"Threads": 1, "Hash": 32, "UCI_LimitStrength": False})
         out = []
-        try:
-            for fen, bot_mid, rep_draw in items:
-                b = chess.Board(fen)
-                if b.outcome(claim_draw=True) is not None:
-                    continue
-                legal = legal_ids_fast(b)
-                if not legal:
-                    continue
-                mpv = min(2, len(legal))
-                infos = eng.analyse(b, limit, multipv=mpv)
-                if not isinstance(infos, list):
-                    infos = [infos]
-                if not infos or "pv" not in infos[0] or not infos[0]["pv"]:
-                    continue
-                best_move = infos[0]["pv"][0]
-                if best_move not in b.legal_moves:
-                    continue
-                best_mid = move_to_canonical_id(b, best_move)
-                val1, cp1 = score_to_winprob_and_cp(infos[0]["score"].pov(b.turn))
-                # Blunder / repetition-draw punishment weighting
-                if rep_draw and cp1 >= 100.0 and bot_mid != best_mid:
-                    w = 5.0
-                    cat = 2  # severely punish throwing away a winning game by repetition/stalemate!
-                elif bot_mid == best_mid:
-                    w = 0.5
-                    cat = 0  # exact match
+        for fen, bot_mid, rep_draw in items:
+            b = chess.Board(fen)
+            if b.outcome(claim_draw=True) is not None:
+                continue
+            legal = legal_ids_fast(b)
+            if not legal:
+                continue
+            mpv = min(2, len(legal))
+            infos = eng.analyse(b, limit, multipv=mpv)
+            if not isinstance(infos, list):
+                infos = [infos]
+            if not infos or "pv" not in infos[0] or not infos[0]["pv"]:
+                continue
+            best_move = infos[0]["pv"][0]
+            if best_move not in b.legal_moves:
+                continue
+            best_mid = move_to_canonical_id(b, best_move)
+            val1, cp1 = score_to_winprob_and_cp(infos[0]["score"].pov(b.turn))
+            # Blunder / repetition-draw punishment weighting
+            if rep_draw and cp1 >= 100.0 and bot_mid != best_mid:
+                w = 5.0
+                cat = 2  # severely punish throwing away a winning game by repetition/stalemate!
+            elif bot_mid == best_mid:
+                w = 0.5
+                cat = 0  # exact match
+            else:
+                is_close = False
+                if len(infos) > 1 and "pv" in infos[1] and infos[1]["pv"]:
+                    m2 = infos[1]["pv"][0]
+                    if m2 in b.legal_moves and move_to_canonical_id(b, m2) == bot_mid:
+                        _, cp2 = score_to_winprob_and_cp(infos[1]["score"].pov(b.turn))
+                        if abs(cp1 - cp2) < 50.0:
+                            is_close = True
+                if is_close:
+                    w = 1.0
+                    cat = 1  # close 2nd choice
                 else:
-                    is_close = False
-                    if len(infos) > 1 and "pv" in infos[1] and infos[1]["pv"]:
-                        m2 = infos[1]["pv"][0]
-                        if m2 in b.legal_moves and move_to_canonical_id(b, m2) == bot_mid:
-                            _, cp2 = score_to_winprob_and_cp(infos[1]["score"].pov(b.turn))
-                            if abs(cp1 - cp2) < 50.0:
-                                is_close = True
-                    if is_close:
-                        w = 1.0
-                        cat = 1  # close 2nd choice
-                    else:
-                        w = 3.0
-                        cat = 2  # mistake / blunder
-                tok = encode_board_fast(b)
-                lids = np.array([mid for _, mid in legal], dtype=np.int16)
-                out.append((tok, lids, int(best_mid), float(val1), float(w), cat))
-        finally:
+                    w = 3.0
+                    cat = 2  # mistake / blunder
+            tok = encode_board_fast(b)
+            lids = np.array([mid for _, mid in legal], dtype=np.int16)
+            out.append((tok, lids, int(best_mid), float(val1), float(w), cat))
+        return out
+
+    labeled = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=active_workers) as pool:
+            futs = [pool.submit(label_worker, eng, ch) for eng, ch in zip(engines, chunks) if ch]
+            for fut in concurrent.futures.as_completed(futs):
+                labeled.extend(fut.result())
+    finally:
+        for eng in engines:
             try:
                 eng.quit()
             except Exception:
                 pass
-        return out
-
-    labeled = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(label_worker, ch) for ch in chunks if ch]
-        for fut in concurrent.futures.as_completed(futs):
-            labeled.extend(fut.result())
+        gc.collect()
 
     cats = [x[5] for x in labeled]
     n = max(1, len(labeled))
@@ -892,7 +923,7 @@ def main():
             print(f"  [OFFICIAL 276g SF19 LADDER] Running milestone benchmark -> {rep_path.name} ...", flush=True)
             subprocess.run(
                 [
-                    sys.executable, "-u", str(Path(__file__).resolve().parents[2] / "scripts" / "elo_test_stockfish.py"),
+                    sys.executable, "-u", r"F:\pawnstar\tools\elo_test_stockfish.py",
                     "--checkpoint", str(best_path),
                     "--stockfish", str(args.stockfish),
                     "--output", str(rep_path),
@@ -935,7 +966,7 @@ def main():
     final_rep = out_root / "elo_official_final.json"
     subprocess.run(
         [
-            sys.executable, "-u", str(Path(__file__).resolve().parents[2] / "scripts" / "elo_test_stockfish.py"),
+            sys.executable, "-u", r"F:\pawnstar\tools\elo_test_stockfish.py",
             "--checkpoint", str(best_path),
             "--stockfish", str(args.stockfish),
             "--output", str(final_rep),

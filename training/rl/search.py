@@ -37,7 +37,10 @@ class Node:
         for move, child in self.children.items():
             v = child.visits
             q = (1.0 - child.total / v) if v else fpu
-            sc = q + c_puct * child.prior * scale / (1 + v)
+            if v and child._term is not _UNSET and child._term is not None:
+                sc = q
+            else:
+                sc = q + c_puct * child.prior * scale / (1 + v)
             if sc > best_score:
                 best_score = sc
                 best_move = move
@@ -90,7 +93,47 @@ def expand(node, prediction):
     return value
 
 
-def search(boards, infer, simulations=32, c_puct=1.5, rng=None, noise=.25, fpu_reduction=0.10, return_q=False):
+def prune_policy(root, legal, c_puct=1.5, fpu_reduction=0.10, q_temp=0.06):
+    """Q-aware policy target pruning: strip noisy low-Q exploration visits while
+    preserving soft probability mass across genuinely competitive moves.
+    """
+    counts = np.array([root.children[m].visits for m, _ in legal], dtype=np.float64)
+    total_visits = counts.sum()
+    if total_visits <= 0:
+        return np.full(len(legal), 1.0 / max(1, len(legal)), dtype=np.float64)
+
+    best_idx = int(counts.argmax())
+    best_move = legal[best_idx][0]
+    best_child = root.children[best_move]
+    best_q = (1.0 - best_child.total / best_child.visits) if best_child.visits else 0.5
+
+    pruned = np.zeros(len(legal), dtype=np.float64)
+    for i, (m, _) in enumerate(legal):
+        child = root.children[m]
+        v = child.visits
+        if v <= 0:
+            continue
+        q = 1.0 - child.total / v
+        q_drop = best_q - q
+        # Drop low-visit exploration probes that turned out clearly worse than the best move.
+        if i != best_idx and v <= 3 and q_drop > 0.10:
+            continue
+        if q_drop > 0.0:
+            kept = float(v) * math.exp(-q_drop / max(1e-3, q_temp))
+            if kept < 0.25 and i != best_idx:
+                kept = 0.0
+        else:
+            # Slightly upweight visited moves with even higher Q than the most-visited move.
+            kept = float(v) * math.exp(min(0.15, -q_drop) / max(1e-3, q_temp))
+        pruned[i] = kept
+
+    s = pruned.sum()
+    if s <= 0.0:
+        return counts / total_visits
+    return pruned / s
+
+
+def search(boards, infer, simulations=32, c_puct=1.5, rng=None, noise=.25, fpu_reduction=0.10, return_q=False, prune_targets=False):
     """One leaf per root per simulation; no search is used in evaluation."""
     if simulations < 1 or c_puct <= 0 or not 0 <= noise <= 1:
         raise ValueError("Invalid search budget or exploration")
@@ -148,8 +191,11 @@ def search(boards, infer, simulations=32, c_puct=1.5, rng=None, noise=.25, fpu_r
                         board.pop()
     result = []
     for legal, root in zip(root_legals, roots):
-        counts = np.array([root.children[m].visits for m, _ in legal], dtype=np.float64)
-        counts /= counts.sum()
+        if prune_targets:
+            counts = prune_policy(root, legal, c_puct=c_puct, fpu_reduction=fpu_reduction)
+        else:
+            counts = np.array([root.children[m].visits for m, _ in legal], dtype=np.float64)
+            counts /= counts.sum()
         if return_q:
             root_q = float(root.total / root.visits) if root.visits else 0.5
             result.append((legal, counts, root_q))

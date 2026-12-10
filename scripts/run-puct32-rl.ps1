@@ -33,9 +33,12 @@ $env:PYTHONUNBUFFERED = "1"
   --lr 3e-6 `
   --kl-weight 0.20 `
   --value-weight 1.50 `
-  --gate-sf32-pairs 16 `
-  --gate-h2h32-pairs 24 `
-  --gate-sf0-pairs 20 `
-  --min-joint-gain 0.015 `
-  --max-regression 0.010 `
+  --gate-sf32-pairs 12 `
+  --gate-h2h32-pairs 32 `
+  --gate-h2h0-pairs 64 `
+  --gate-sf0-pairs 16 `
+  --min-joint-gain 0.020 `
+  --min-h2h32 0.515 `
+  --min-h2h0 0.495 `
+  --max-sf-drop 0.040 `
   *>> $logFile

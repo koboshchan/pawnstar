@@ -105,15 +105,19 @@ def test_blend_tactical_target_repairs_blindspot_without_one_hot_collapse():
 
 
 def test_dual_gate_decision_blocks_single_mode_regression():
-    # Improves both -> promote
-    d_both = dual_gate_decision(0.50, 0.54, 0.54, 0.60, 0.62)
+    # Improves both H2H and holds SF -> promote
+    d_both = dual_gate_decision(0.50, 0.52, h2h_32=0.54, best_sf0=0.60, cand_sf0=0.61, h2h_0=0.52)
     assert d_both["promoted"] is True
-    assert d_both["joint_gain"] > 0.015
+    assert d_both["joint_gain"] > 0.020
 
-    # Huge 0-search gain (+6%) but PUCT32 regressed (-2%) -> REJECT!
-    d_hurt_puct = dual_gate_decision(0.50, 0.48, 0.48, 0.60, 0.66)
-    assert d_hurt_puct["promoted"] is False
+    # Noisy SF32 spike (+11%) CANNOT override an H2H32 loss (40.4%) -> REJECT!
+    d_sf_mask = dual_gate_decision(0.43, 0.54, h2h_32=0.404, best_sf0=0.48, cand_sf0=0.52, h2h_0=0.53)
+    assert d_sf_mask["promoted"] is False
 
-    # Huge PUCT32 gain (+5%) but 0-search regressed (-2%) -> REJECT!
-    d_hurt_0 = dual_gate_decision(0.50, 0.55, 0.55, 0.60, 0.58)
+    # Strong PUCT32 H2H (+5%) but 0-search H2H regressed (48%) -> REJECT!
+    d_hurt_0 = dual_gate_decision(0.50, 0.52, h2h_32=0.55, best_sf0=0.60, cand_sf0=0.59, h2h_0=0.48)
     assert d_hurt_0["promoted"] is False
+
+    # Both H2H improved, but external SF32 collapsed (-6%) -> REJECT (anti-drift guard)!
+    d_drift = dual_gate_decision(0.50, 0.44, h2h_32=0.55, best_sf0=0.60, cand_sf0=0.61, h2h_0=0.53)
+    assert d_drift["promoted"] is False

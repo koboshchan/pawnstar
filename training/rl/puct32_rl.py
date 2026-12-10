@@ -63,7 +63,10 @@ def move_to_canonical_id(board: chess.Board, move: chess.Move) -> int:
 
 
 def score_to_winprob_and_cp(pov_score) -> tuple[float, float]:
-    """Convert Stockfish PovScore into (win_prob in [0, 1], clamped centipawns)."""
+    """Convert Stockfish PovScore into (win_prob in [0, 1], clamped centipawns).
+
+    Uses sigmoid(cp / 400.0) to match Pawnstar's pretrained value head and AnchorPool exactly.
+    """
     if pov_score.is_mate():
         m = pov_score.mate()
         if m is None:
@@ -71,7 +74,7 @@ def score_to_winprob_and_cp(pov_score) -> tuple[float, float]:
         return (1.0, 2000.0) if m > 0 else (0.0, -2000.0)
     cp = float(pov_score.score(mate_score=2000))
     cp_c = max(-2000.0, min(2000.0, cp))
-    wp = 1.0 / (1.0 + math.exp(-cp_c / 111.7))
+    wp = 1.0 / (1.0 + math.exp(-cp_c / 400.0))
     return wp, cp_c
 
 
@@ -135,8 +138,8 @@ def blend_tactical_target(
     best_cp: float,
     move_cps: dict,
     rep_draw: bool = False,
-    val_err_thresh: float = 0.18,
-    cp_loss_thresh: float = 100.0,
+    val_err_thresh: float = 0.25,
+    cp_loss_thresh: float = 150.0,
 ):
     """Repair tactical blind spots using soft Stockfish MultiPV=4 targets without 1-hot collapse.
 
@@ -188,30 +191,37 @@ def dual_gate_decision(
     h2h_32: float,
     best_sf0: float,
     cand_sf0: float,
-    min_joint_gain: float = 0.015,
-    max_regression: float = 0.010,
+    h2h_0: float = 0.5,
+    min_joint_gain: float = 0.020,
+    min_h2h32: float = 0.515,
+    min_h2h0: float = 0.495,
+    max_sf_drop: float = 0.040,
 ) -> dict:
-    """Simultaneous promotion gate for BOTH 32-sim PUCT and searchless (0-search).
+    """H2H-primary simultaneous promotion gate for BOTH 32-sim PUCT and searchless (0-search).
 
-    Prevents boosting one mode at the expense of the other.
+    Never allows noisy Stockfish RNG to override a head-to-head loss against best.pt.
     """
     delta_sf32 = cand_sf32 - best_sf32
+    delta_sf0 = cand_sf0 - best_sf0
     delta_h2h32 = h2h_32 - 0.5
-    delta_puct32 = 0.5 * delta_sf32 + 0.5 * delta_h2h32
-    delta_0search = cand_sf0 - best_sf0
-    joint_gain = 0.60 * delta_puct32 + 0.40 * delta_0search
+    delta_h2h0 = h2h_0 - 0.5
+    joint_gain = 0.60 * delta_h2h32 + 0.40 * delta_h2h0
     promoted = (
         joint_gain >= min_joint_gain
-        and delta_puct32 >= -max_regression
-        and delta_0search >= -max_regression
+        and h2h_32 >= min_h2h32
+        and h2h_0 >= min_h2h0
+        and delta_sf32 >= -max_sf_drop
+        and delta_sf0 >= -max_sf_drop
     )
     return dict(
         promoted=bool(promoted),
         joint_gain=round(joint_gain, 4),
-        delta_puct32=round(delta_puct32, 4),
+        delta_puct32=round(delta_h2h32, 4),
+        delta_0search=round(delta_h2h0, 4),
         delta_sf32=round(delta_sf32, 4),
-        delta_h2h32=round(delta_h2h32, 4),
-        delta_0search=round(delta_0search, 4),
+        delta_sf0=round(delta_sf0, 4),
+        h2h_32=round(h2h_32, 4),
+        h2h_0=round(h2h_0, 4),
     )
 
 
@@ -899,6 +909,57 @@ def _eval_h2h_puct(
     )
 
 
+def _eval_h2h_0search(
+    infer_cand,
+    infer_best,
+    pairs: int,
+    seed: int,
+    opening_fens=None,
+    max_plies: int = 220,
+):
+    """Paired color-swapped H2H match at 0-search (pure legal argmax) between candidate and best."""
+    t0 = time.monotonic()
+    ops = sample_opening_boards(pairs, seed, opening_fens)
+    boards, cand_colors = [], []
+    for op in ops:
+        boards.append(op.copy(stack=True))
+        cand_colors.append(chess.WHITE)
+        boards.append(op.copy(stack=True))
+        cand_colors.append(chess.BLACK)
+
+    for _ in range(max_plies):
+        c_idx, b_idx = [], []
+        for i, b in enumerate(boards):
+            if b.outcome(claim_draw=True) is not None:
+                continue
+            if b.turn == cand_colors[i]:
+                c_idx.append(i)
+            else:
+                b_idx.append(i)
+        if not c_idx and not b_idx:
+            break
+        if c_idx:
+            preds = infer_cand([boards[i] for i in c_idx])
+            for i, (legal, prior, _) in zip(c_idx, preds):
+                boards[i].push(legal[int(prior.argmax())][0])
+        if b_idx:
+            preds = infer_best([boards[i] for i in b_idx])
+            for i, (legal, prior, _) in zip(b_idx, preds):
+                boards[i].push(legal[int(prior.argmax())][0])
+
+    scores = []
+    for b, col in zip(boards, cand_colors):
+        out = b.outcome(claim_draw=True)
+        if out is None:
+            continue
+        scores.append(0.5 if out.winner is None else (1.0 if out.winner == col else 0.0))
+    return dict(
+        games=len(scores),
+        score=round(sum(scores) / max(1, len(scores)), 4),
+        elapsed_s=round(time.monotonic() - t0, 1),
+    )
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--init-checkpoint", required=True)
@@ -927,10 +988,13 @@ def main():
     ap.add_argument("--kl-weight", type=float, default=0.20)
     ap.add_argument("--value-weight", type=float, default=1.50)
     ap.add_argument("--gate-sf32-pairs", type=int, default=16)
-    ap.add_argument("--gate-h2h32-pairs", type=int, default=24)
+    ap.add_argument("--gate-h2h32-pairs", type=int, default=32)
+    ap.add_argument("--gate-h2h0-pairs", type=int, default=64)
     ap.add_argument("--gate-sf0-pairs", type=int, default=20)
-    ap.add_argument("--min-joint-gain", type=float, default=0.015)
-    ap.add_argument("--max-regression", type=float, default=0.010)
+    ap.add_argument("--min-joint-gain", type=float, default=0.020)
+    ap.add_argument("--min-h2h32", type=float, default=0.515)
+    ap.add_argument("--min-h2h0", type=float, default=0.495)
+    ap.add_argument("--max-sf-drop", type=float, default=0.040)
     ap.add_argument("--seed", type=int, default=777)
     args = ap.parse_args()
 
@@ -964,6 +1028,7 @@ def main():
     sf32_levels = [2300, 2550]
     sf0_levels = [1600, 1900, 2200]
     rounds_done = 0
+    consecutive_errors = 0
 
     print(
         f"\n=== Starting Dual-Mode PUCT-32 + Searchless RL "
@@ -975,141 +1040,165 @@ def main():
     while time.monotonic() < deadline:
         if args.max_rounds > 0 and rounds_done >= args.max_rounds:
             break
-        round_num += 1
-        rounds_done += 1
+        next_round = round_num + 1
         r_t0 = time.monotonic()
         rem_h = max(0.0, (deadline - r_t0) / 3600.0)
-        print(f"\n==================== ROUND {round_num:03d} ({rem_h:.2f}h remaining) ====================", flush=True)
+        print(f"\n==================== ROUND {next_round:03d} ({rem_h:.2f}h remaining) ====================", flush=True)
 
-        # 1. Self-play with KataGo playout cap randomization + policy target pruning
-        best_model = load_policy_value(str(best_path), "cuda", use_ema=True)
-        infer_best = Network(best_model, "cuda", batch_size=256)
-        recorded, sp_stats = playout_cap_selfplay(
-            infer_best,
-            games=args.selfplay_games,
-            parallel=args.selfplay_parallel,
-            full_sims=args.full_sims,
-            fast_sims=args.fast_sims,
-            full_frac=args.full_frac,
-            seed=args.seed + 10000 + round_num,
-            opening_fens=opening_fens,
-        )
-        del best_model, infer_best
-        gc.collect()
-        torch.cuda.empty_cache()
-        print(
-            f"  [1/4 SELF-PLAY {args.full_sims}/{args.fast_sims}sim] games={sp_stats['games']} "
-            f"full_positions={sp_stats['positions']:,} results={sp_stats['results']} ({sp_stats['elapsed_s']}s)",
-            flush=True,
-        )
-
-        # 2. Soft Stockfish 19 MultiPV=4 tactical blind-spot repair
-        rows, audit_stats = audit_positions_with_sf19(
-            recorded,
-            args.stockfish,
-            max_audit=args.max_audit,
-            depth=args.audit_depth,
-            movetime=args.audit_time,
-            workers=args.workers,
-            seed=args.seed + 20000 + round_num,
-        )
-        shard_path = shards_dir / f"round-{round_num:03d}.npz"
-        save_rl_shard(shard_path, rows)
-        print(
-            f"  [2/4 SF19 SOFT AUDIT d{args.audit_depth} MPV4] saved={audit_stats['total']:,} "
-            f"(audited={audit_stats['audited']:,}: agree={audit_stats['agree_pct']}% "
-            f"blindspot={audit_stats['blindspot_pct']}% rep={audit_stats['rep_blunder_pct']}%) ({audit_stats['elapsed_s']}s)",
-            flush=True,
-        )
-
-        # 3. Dual-anchored BF16 training (70% RL sliding window + 30% Lichess anchor)
-        recent_shards = sorted(shards_dir.glob("round-*.npz"))[-args.window_rounds:]
-        rl_data = load_rl_shards(recent_shards)
-        round_steps = min(args.steps, max(200, int(round(2.5 * len(rl_data[0]) / (args.micro_batch * args.accum * 0.70)))))
-        round_eval_every = min(args.eval_every, round_steps)
-        print(
-            f"  [3/4 TRAIN 70/30] rl_pool={len(rl_data[0]):,} ({len(recent_shards)} shards) "
-            f"+ 30% Lichess anchor | steps={round_steps} (kl={args.kl_weight}, val_w={args.value_weight})",
-            flush=True,
-        )
-        for p in tmp_dir.glob("*.pt"):
-            p.unlink(missing_ok=True)
-        snaps, train_metrics = train_puct32_round(
-            best_path=best_path,
-            anchor_ckpt_path=Path(args.anchor_checkpoint),
-            rl_data=rl_data,
-            anchor_pool=anchor_pool,
-            out_dir=tmp_dir,
-            steps=round_steps,
-            micro_batch=args.micro_batch,
-            accum=args.accum,
-            lr=args.lr,
-            kl_weight=args.kl_weight,
-            value_weight=args.value_weight,
-            eval_every=round_eval_every,
-            seed=args.seed + 30000 + round_num,
-        )
-
-        # 4. Dual-mode promotion gate: 32-sim PUCT + 0-search argmax
-        gate_seed = args.seed + 50000 + round_num * 17
-        best_model = load_policy_value(str(best_path), "cuda", use_ema=True)
-        infer_best = Network(best_model, "cuda", batch_size=256)
-        best_sf32 = _eval_vs_sf(
-            infer_best, args.stockfish, sf32_levels, args.gate_sf32_pairs,
-            gate_seed, movetime=0.08, workers=args.workers, simulations=32, opening_fens=opening_fens,
-        )
-        best_sf0 = _eval_vs_sf(
-            infer_best, args.stockfish, sf0_levels, args.gate_sf0_pairs,
-            gate_seed + 500, movetime=0.06, workers=args.workers, simulations=0, opening_fens=opening_fens,
-        )
-        print(
-            f"  [4/4 DUAL GATE] BEST: PUCT32={best_sf32['total_score']*100:.2f}% {best_sf32['levels']} "
-            f"({best_sf32['elapsed_s']}s) | 0-SEARCH={best_sf0['total_score']*100:.2f}% {best_sf0['levels']} "
-            f"({best_sf0['elapsed_s']}s)",
-            flush=True,
-        )
-
-        best_cand = None
-        best_dec = None
-        best_cand_info = None
-        for sp in snaps:
-            cand_model = load_policy_value(str(sp), "cuda", use_ema=True)
-            infer_cand = Network(cand_model, "cuda", batch_size=256)
-            c_sf32 = _eval_vs_sf(
-                infer_cand, args.stockfish, sf32_levels, args.gate_sf32_pairs,
-                gate_seed, movetime=0.08, workers=args.workers, simulations=32, opening_fens=opening_fens,
+        try:
+            # 1. Self-play with KataGo playout cap randomization + policy target pruning
+            best_model = load_policy_value(str(best_path), "cuda", use_ema=True)
+            infer_best = Network(best_model, "cuda", batch_size=256)
+            recorded, sp_stats = playout_cap_selfplay(
+                infer_best,
+                games=args.selfplay_games,
+                parallel=args.selfplay_parallel,
+                full_sims=args.full_sims,
+                fast_sims=args.fast_sims,
+                full_frac=args.full_frac,
+                seed=args.seed + 10000 + next_round,
+                opening_fens=opening_fens,
             )
-            c_h2h32 = _eval_h2h_puct(
-                infer_cand, infer_best, args.gate_h2h32_pairs,
-                gate_seed + 900, simulations=32, opening_fens=opening_fens,
-            )
-            c_sf0 = _eval_vs_sf(
-                infer_cand, args.stockfish, sf0_levels, args.gate_sf0_pairs,
-                gate_seed + 500, movetime=0.06, workers=args.workers, simulations=0, opening_fens=opening_fens,
-            )
-            del cand_model, infer_cand
+            del best_model, infer_best
             gc.collect()
             torch.cuda.empty_cache()
-
-            dec = dual_gate_decision(
-                best_sf32["total_score"], c_sf32["total_score"], c_h2h32["score"],
-                best_sf0["total_score"], c_sf0["total_score"],
-                min_joint_gain=args.min_joint_gain, max_regression=args.max_regression,
-            )
             print(
-                f"    CAND {sp.name}: PUCT32={c_sf32['total_score']*100:.2f}% (H2H={c_h2h32['score']*100:.1f}%, "
-                f"d32={dec['delta_puct32']*100:+.2f}%) | 0-SEARCH={c_sf0['total_score']*100:.2f}% "
-                f"(d0={dec['delta_0search']*100:+.2f}%) | joint={dec['joint_gain']*100:+.2f}%",
+                f"  [1/4 SELF-PLAY {args.full_sims}/{args.fast_sims}sim] games={sp_stats['games']} "
+                f"full_positions={sp_stats['positions']:,} results={sp_stats['results']} ({sp_stats['elapsed_s']}s)",
                 flush=True,
             )
-            if best_dec is None or dec["joint_gain"] > best_dec["joint_gain"]:
-                best_cand = sp
-                best_dec = dec
-                best_cand_info = dict(sf32=c_sf32, h2h32=c_h2h32, sf0=c_sf0)
 
-        del best_model, infer_best
-        gc.collect()
-        torch.cuda.empty_cache()
+            # 2. Soft Stockfish 19 MultiPV=4 tactical blind-spot repair (matched cp/400 scale)
+            rows, audit_stats = audit_positions_with_sf19(
+                recorded,
+                args.stockfish,
+                max_audit=args.max_audit,
+                depth=args.audit_depth,
+                movetime=args.audit_time,
+                workers=args.workers,
+                seed=args.seed + 20000 + next_round,
+            )
+            shard_path = shards_dir / f"round-{next_round:03d}.npz"
+            save_rl_shard(shard_path, rows)
+            print(
+                f"  [2/4 SF19 SOFT AUDIT d{args.audit_depth} MPV4] saved={audit_stats['total']:,} "
+                f"(audited={audit_stats['audited']:,}: agree={audit_stats['agree_pct']}% "
+                f"blindspot={audit_stats['blindspot_pct']}% rep={audit_stats['rep_blunder_pct']}%) ({audit_stats['elapsed_s']}s)",
+                flush=True,
+            )
+
+            # 3. Dual-anchored BF16 training (70% RL sliding window + 30% Lichess anchor)
+            recent_shards = sorted(shards_dir.glob("round-*.npz"))[-args.window_rounds:]
+            rl_data = load_rl_shards(recent_shards)
+            round_steps = min(args.steps, max(200, int(round(2.5 * len(rl_data[0]) / (args.micro_batch * args.accum * 0.70)))))
+            round_eval_every = min(args.eval_every, round_steps)
+            print(
+                f"  [3/4 TRAIN 70/30] rl_pool={len(rl_data[0]):,} ({len(recent_shards)} shards) "
+                f"+ 30% Lichess anchor | steps={round_steps} (kl={args.kl_weight}, val_w={args.value_weight})",
+                flush=True,
+            )
+            for p in tmp_dir.glob("*.pt"):
+                p.unlink(missing_ok=True)
+            snaps, train_metrics = train_puct32_round(
+                best_path=best_path,
+                anchor_ckpt_path=Path(args.anchor_checkpoint),
+                rl_data=rl_data,
+                anchor_pool=anchor_pool,
+                out_dir=tmp_dir,
+                steps=round_steps,
+                micro_batch=args.micro_batch,
+                accum=args.accum,
+                lr=args.lr,
+                kl_weight=args.kl_weight,
+                value_weight=args.value_weight,
+                eval_every=round_eval_every,
+                seed=args.seed + 30000 + next_round,
+            )
+
+            # 4. H2H-primary dual-mode promotion gate: 32-sim PUCT + 0-search argmax
+            gate_seed = args.seed + 50000 + next_round * 17
+            best_model = load_policy_value(str(best_path), "cuda", use_ema=True)
+            infer_best = Network(best_model, "cuda", batch_size=256)
+            best_sf32 = _eval_vs_sf(
+                infer_best, args.stockfish, sf32_levels, args.gate_sf32_pairs,
+                gate_seed, movetime=0.08, workers=args.workers, simulations=32, opening_fens=opening_fens,
+            )
+            best_sf0 = _eval_vs_sf(
+                infer_best, args.stockfish, sf0_levels, args.gate_sf0_pairs,
+                gate_seed + 500, movetime=0.06, workers=args.workers, simulations=0, opening_fens=opening_fens,
+            )
+            print(
+                f"  [4/4 DUAL GATE] BEST: SF32={best_sf32['total_score']*100:.2f}% {best_sf32['levels']} "
+                f"({best_sf32['elapsed_s']}s) | SF0={best_sf0['total_score']*100:.2f}% {best_sf0['levels']} "
+                f"({best_sf0['elapsed_s']}s)",
+                flush=True,
+            )
+
+            best_cand = None
+            best_dec = None
+            best_cand_info = None
+            for sp in snaps:
+                cand_model = load_policy_value(str(sp), "cuda", use_ema=True)
+                infer_cand = Network(cand_model, "cuda", batch_size=256)
+                c_h2h32 = _eval_h2h_puct(
+                    infer_cand, infer_best, args.gate_h2h32_pairs,
+                    gate_seed + 900, simulations=32, opening_fens=opening_fens,
+                )
+                c_h2h0 = _eval_h2h_0search(
+                    infer_cand, infer_best, args.gate_h2h0_pairs,
+                    gate_seed + 1300, opening_fens=opening_fens,
+                )
+                c_sf32 = _eval_vs_sf(
+                    infer_cand, args.stockfish, sf32_levels, args.gate_sf32_pairs,
+                    gate_seed, movetime=0.08, workers=args.workers, simulations=32, opening_fens=opening_fens,
+                )
+                c_sf0 = _eval_vs_sf(
+                    infer_cand, args.stockfish, sf0_levels, args.gate_sf0_pairs,
+                    gate_seed + 500, movetime=0.06, workers=args.workers, simulations=0, opening_fens=opening_fens,
+                )
+                del cand_model, infer_cand
+                gc.collect()
+                torch.cuda.empty_cache()
+
+                dec = dual_gate_decision(
+                    best_sf32["total_score"], c_sf32["total_score"], c_h2h32["score"],
+                    best_sf0["total_score"], c_sf0["total_score"], h2h_0=c_h2h0["score"],
+                    min_joint_gain=args.min_joint_gain, min_h2h32=args.min_h2h32,
+                    min_h2h0=args.min_h2h0, max_sf_drop=args.max_sf_drop,
+                )
+                print(
+                    f"    CAND {sp.name}: H2H32={c_h2h32['score']*100:.1f}% (SF32={c_sf32['total_score']*100:.1f}%, "
+                    f"dSF={dec['delta_sf32']*100:+.1f}%) | H2H0={c_h2h0['score']*100:.1f}% "
+                    f"(SF0={c_sf0['total_score']*100:.1f}%, dSF={dec['delta_sf0']*100:+.1f}%) | "
+                    f"joint_h2h={dec['joint_gain']*100:+.2f}%",
+                    flush=True,
+                )
+                if best_dec is None or (dec["promoted"], dec["joint_gain"]) > (best_dec["promoted"], best_dec["joint_gain"]):
+                    best_cand = sp
+                    best_dec = dec
+                    best_cand_info = dict(sf32=c_sf32, h2h32=c_h2h32, h2h0=c_h2h0, sf0=c_sf0)
+
+            del best_model, infer_best
+            gc.collect()
+            torch.cuda.empty_cache()
+        except (TimeoutError, chess.engine.EngineTerminatedError, OSError) as exc:
+            consecutive_errors += 1
+            print(
+                f"  [WARN] Round {next_round:03d} hit transient engine error ({type(exc).__name__}: {exc}); "
+                f"retry {consecutive_errors}/5 after 20s...",
+                flush=True,
+            )
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if consecutive_errors >= 5:
+                raise
+            time.sleep(20.0)
+            continue
+
+        consecutive_errors = 0
+        round_num = next_round
+        rounds_done += 1
 
         promoted = bool(best_dec and best_dec["promoted"])
         promoted_file = None
@@ -1122,14 +1211,14 @@ def main():
             shutil.copy2(best_cand, promoted_file)
             print(
                 f"  >>> PROMOTED #{promotions_total}: {promoted_file.name} -> best.pt "
-                f"(joint={best_dec['joint_gain']*100:+.2f}%, d32={best_dec['delta_puct32']*100:+.2f}%, "
-                f"d0={best_dec['delta_0search']*100:+.2f}%) <<<",
+                f"(joint_h2h={best_dec['joint_gain']*100:+.2f}%, H2H32={best_dec['h2h_32']*100:.1f}%, "
+                f"H2H0={best_dec['h2h_0']*100:.1f}%) <<<",
                 flush=True,
             )
         else:
             print(
-                f"  --- KEPT best.pt (joint={best_dec['joint_gain']*100:+.2f}%, "
-                f"d32={best_dec['delta_puct32']*100:+.2f}%, d0={best_dec['delta_0search']*100:+.2f}%) ---",
+                f"  --- KEPT best.pt (joint_h2h={best_dec['joint_gain']*100:+.2f}%, "
+                f"H2H32={best_dec['h2h_32']*100:.1f}%, H2H0={best_dec['h2h_0']*100:.1f}%) ---",
                 flush=True,
             )
 

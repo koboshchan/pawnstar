@@ -26,10 +26,11 @@ $env:PYTHONUNBUFFERED = "1"
   --distill-end 0.20 `
   --distill-anneal-steps 40000 `
   --value-weight 0.50 `
+  --min-policy-cp -600 `
   --ema-decay 0.998 `
   --ema-every 10 `
   --eval-every 1000 `
-  --save-every 5000 `
+  --save-every 2500 `
   --elo-every 15000 `
   --log-every 100 `
   *>> $logFile

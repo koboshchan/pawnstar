@@ -33,7 +33,19 @@ from training.fast_cuda import FastPolicyValueBF16
 from training.model import CONFIGS, Config, PolicyValue
 
 
-def _extract_split(npz_path: Path, split_id: int):
+def compute_policy_keep_mask(cp: np.ndarray, mate: np.ndarray, min_policy_cp: float = -600.0) -> np.ndarray:
+    """Keep policy supervision on playable and winning positions (including opponent blunders),
+    while filtering out policy loss on positions where our side is already dead lost or getting mated.
+
+    Value supervision is kept on 100% of positions so PUCT accurately evaluates losing states.
+    """
+    is_getting_mated = mate < 0
+    is_dead_lost = (mate == 0) & np.isfinite(cp) & (cp < min_policy_cp)
+    keep = ~(is_getting_mated | is_dead_lost)
+    return keep.astype(np.float32)
+
+
+def _extract_split(npz_path: Path, split_id: int, min_policy_cp: float = -600.0):
     with np.load(npz_path, allow_pickle=False) as d:
         mask = d["split"] == split_id
         if not np.any(mask):
@@ -50,10 +62,11 @@ def _extract_split(npz_path: Path, split_id: int):
         has_cp = (~has_mate) & np.isfinite(cp)
         val[has_cp] = 1.0 / (1.0 + np.exp(-np.clip(cp[has_cp] / 400.0, -20.0, 20.0)))
         vld[has_cp] = 1.0
-        return tok, lbl, val, vld
+        pol_keep = compute_policy_keep_mask(cp, mate, min_policy_cp=min_policy_cp)
+        return tok, lbl, val, vld, pol_keep
 
 
-def shard_batch_iterator(data_dir: Path, micro_batch: int, seed: int, start_epoch: int = 0):
+def shard_batch_iterator(data_dir: Path, micro_batch: int, seed: int, start_epoch: int = 0, min_policy_cp: float = -600.0):
     """Streams shuffled micro-batches across all shard-*.npz files (re-scans dir every epoch)."""
     epoch = start_epoch
     while True:
@@ -65,25 +78,27 @@ def shard_batch_iterator(data_dir: Path, micro_batch: int, seed: int, start_epoc
         # Load 4 shards at a time (~400k rows, ~35 MB RAM) for rich cross-shard shuffling
         group_size = 4
         for g_start in range(0, len(order), group_size):
-            tok_l, lbl_l, val_l, vld_l = [], [], [], []
+            tok_l, lbl_l, val_l, vld_l, pm_l = [], [], [], [], []
             for idx in order[g_start:g_start + group_size]:
-                chunk = _extract_split(shards[int(idx)], 0)
+                chunk = _extract_split(shards[int(idx)], 0, min_policy_cp=min_policy_cp)
                 if chunk is not None:
                     tok_l.append(chunk[0])
                     lbl_l.append(chunk[1])
                     val_l.append(chunk[2])
                     vld_l.append(chunk[3])
+                    pm_l.append(chunk[4])
             if not tok_l:
                 continue
             tok = np.concatenate(tok_l, axis=0)
             lbl = np.concatenate(lbl_l, axis=0)
             val = np.concatenate(val_l, axis=0)
             vld = np.concatenate(vld_l, axis=0)
+            pm = np.concatenate(pm_l, axis=0)
             perm = rng.permutation(len(tok))
             n_full = (len(perm) // micro_batch) * micro_batch
             for pos in range(0, n_full, micro_batch):
                 sel = perm[pos:pos + micro_batch]
-                yield epoch, len(shards), tok[sel], lbl[sel], val[sel], vld[sel]
+                yield epoch, len(shards), tok[sel], lbl[sel], val[sel], vld[sel], pm[sel]
         epoch += 1
 
 
@@ -200,6 +215,8 @@ def main():
     ap.add_argument("--distill-end", type=float, default=0.20)
     ap.add_argument("--distill-anneal-steps", type=int, default=40000)
     ap.add_argument("--value-weight", type=float, default=0.50)
+    ap.add_argument("--min-policy-cp", type=float, default=-600.0,
+                    help="Mask policy loss on positions where our side is getting mated or cp < this threshold")
     ap.add_argument("--ema-decay", type=float, default=0.998)
     ap.add_argument("--ema-every", type=int, default=10)
     ap.add_argument("--eval-every", type=int, default=1000)
@@ -268,7 +285,10 @@ def main():
         flush=True,
     )
 
-    data_iter = shard_batch_iterator(Path(args.data), args.micro_batch, args.seed, start_epoch=start_epoch)
+    data_iter = shard_batch_iterator(
+        Path(args.data), args.micro_batch, args.seed,
+        start_epoch=start_epoch, min_policy_cp=args.min_policy_cp,
+    )
     t_start = time.monotonic()
     t_window = t_start
     steps_in_window = 0
@@ -304,11 +324,12 @@ def main():
         tot_loss = tot_ce = tot_kl = tot_val = 0.0
 
         for _ in range(args.accum):
-            cur_epoch, n_shards, tok_np, lbl_np, val_np, vld_np = next(data_iter)
+            cur_epoch, n_shards, tok_np, lbl_np, val_np, vld_np, pm_np = next(data_iter)
             tok = torch.as_tensor(tok_np, dtype=torch.long, device=device)
             lbl = torch.as_tensor(lbl_np, dtype=torch.long, device=device)
             vt = torch.as_tensor(val_np, dtype=torch.float32, device=device)
             vd = torch.as_tensor(vld_np, dtype=torch.float32, device=device)
+            pm = torch.as_tensor(pm_np, dtype=torch.float32, device=device)
 
             with torch.no_grad():
                 t_logits, t_val_logits = teacher(tok)
@@ -321,11 +342,12 @@ def main():
 
             s_logits_f = s_logits.float()
             s_logp = F.log_softmax(s_logits_f, dim=-1)
-            loss_ce = F.nll_loss(s_logp, lbl)
-            loss_kl = (t_p * (t_logp - s_logp)).sum(dim=-1).mean()
+            pm_denom = pm.sum().clamp_min(1.0)
+            loss_ce = (F.nll_loss(s_logp, lbl, reduction="none") * pm).sum() / pm_denom
+            loss_kl = ((t_p * (t_logp - s_logp)).sum(dim=-1) * pm).sum() / pm_denom
             loss_pol = (1.0 - alpha) * loss_ce + alpha * loss_kl
 
-            # Hybrid value target: blend ground-truth Lichess value with teacher win-prob
+            # Hybrid value target: keep 100% of positions (including lost ones) so PUCT sees losing evals
             blended_val = torch.where(vd > 0.5, (1.0 - alpha) * vt + alpha * t_wp, t_wp)
             loss_val = F.binary_cross_entropy_with_logits(s_val.float(), blended_val)
 

@@ -8,6 +8,7 @@ import math
 import chess
 import numpy as np
 import torch
+from training.fast_cuda import CudaGraphEngine
 from training.play import encode_board, legal_ids
 
 _UNSET = object()
@@ -56,17 +57,38 @@ def backup(path, value):
 
 
 class Network:
-    def __init__(self, model, device="cpu", batch_size=256):
+    def __init__(self, model, device="cpu", batch_size=256, use_cuda_graph=True):
         self.model = model
         self.device = torch.device(device)
         self.batch_size = batch_size
+        self._cg = None
+        if use_cuda_graph and self.device.type == "cuda" and torch.cuda.is_available():
+            try:
+                self._cg = CudaGraphEngine(model, self.device, prewarm=(1,))
+            except Exception:
+                self._cg = None
 
     @torch.inference_mode()
     def __call__(self, boards):
         if not boards:
             return []
-        self.model.eval()
         result = []
+        if self._cg is not None:
+            tokens_np = np.stack([encode_board(b) for b in boards]).astype(np.int64, copy=False)
+            logits_cpu, val_logits = self._cg.evaluate_tokens(tokens_np)
+            val_clamped = np.clip(val_logits, -20.0, 20.0)
+            values_cpu = 1.0 / (1.0 + np.exp(-val_clamped))
+            for board, row, value in zip(boards, logits_cpu, values_cpu):
+                legal = legal_ids(board)
+                ids = [i for _, i in legal]
+                x = row[ids]
+                x = x - x.max()
+                prior = np.exp(x).astype(np.float64)
+                prior /= prior.sum()
+                result.append((legal, prior, float(value)))
+            return result
+
+        self.model.eval()
         use_amp = self.device.type == "cuda"
         for start in range(0, len(boards), self.batch_size):
             chunk = boards[start:start+self.batch_size]
@@ -133,9 +155,23 @@ def prune_policy(root, legal, c_puct=1.5, fpu_reduction=0.10, q_temp=0.06):
     return pruned / s
 
 
-def search(boards, infer, simulations=32, c_puct=1.5, rng=None, noise=.25, fpu_reduction=0.10, return_q=False, prune_targets=False):
-    """One leaf per root per simulation; no search is used in evaluation."""
-    if simulations < 1 or c_puct <= 0 or not 0 <= noise <= 1:
+def _apply_vloss(path):
+    path[0].visits += 1
+    for node in path[1:]:
+        node.visits += 1
+        node.total += 1.0
+
+
+def _revert_vloss(path):
+    path[0].visits -= 1
+    for node in path[1:]:
+        node.visits -= 1
+        node.total -= 1.0
+
+
+def search(boards, infer, simulations=32, c_puct=1.5, rng=None, noise=.25, fpu_reduction=0.10, return_q=False, prune_targets=False, leaf_batch=1):
+    """PUCT search with CUDA-graph-friendly batching and optional virtual-loss leaf batching."""
+    if simulations < 1 or c_puct <= 0 or not 0 <= noise <= 1 or leaf_batch < 1:
         raise ValueError("Invalid search budget or exploration")
     if any(terminal_value(b) is not None for b in boards):
         raise ValueError("Search roots must be nonterminal")
@@ -153,42 +189,97 @@ def search(boards, infer, simulations=32, c_puct=1.5, rng=None, noise=.25, fpu_r
             eta = rng.dirichlet(np.full(len(root.children), .3))
             for child, e in zip(root.children.values(), eta):
                 child.prior = (1.0 - noise) * child.prior + noise * float(e)
-    for _ in range(simulations):
-        pending = []
-        for board, root in zip(boards, roots):
-            node, path = root, [root]
-            pushed = 0
-            try:
-                while node.children:
-                    move, node = node.select(c_puct, fpu_reduction)
-                    board.push(move)
-                    pushed += 1
-                    path.append(node)
-                term = node._term
-                if term is _UNSET:
-                    term = terminal_value(board)
-                    node._term = term
-                if term is not None:
-                    backup(path, term)
+
+    if leaf_batch == 1:
+        for _ in range(simulations):
+            pending = []
+            for board, root in zip(boards, roots):
+                node, path = root, [root]
+                pushed = 0
+                try:
+                    while node.children:
+                        move, node = node.select(c_puct, fpu_reduction)
+                        board.push(move)
+                        pushed += 1
+                        path.append(node)
+                    term = node._term
+                    if term is _UNSET:
+                        term = terminal_value(board)
+                        node._term = term
+                    if term is not None:
+                        backup(path, term)
+                        for _k in range(pushed):
+                            board.pop()
+                        pushed = 0
+                    else:
+                        pending.append((board.copy(stack=False), board, pushed, node, path))
+                        pushed = 0
+                except Exception:
                     for _k in range(pushed):
                         board.pop()
+                    raise
+            if pending:
+                try:
+                    preds = infer([p[0] for p in pending])
+                    for (_, board, pushed, node, path), pred in zip(pending, preds):
+                        backup(path, expand(node, pred))
+                finally:
+                    for _, board, pushed, _, _ in pending:
+                        for _k in range(pushed):
+                            board.pop()
+    else:
+        sims_done = 0
+        while sims_done < simulations:
+            step_batch = min(leaf_batch, simulations - sims_done)
+            sims_done += step_batch
+            pending_eval = []   # (board_copy, node, path)
+            eval_map = {}       # id(node) -> index in pending_eval
+            dup_paths = []      # (node_id, path)
+            vloss_paths = []    # all paths with active virtual loss
+            for board, root in zip(boards, roots):
+                for _ in range(step_batch):
+                    node, path = root, [root]
                     pushed = 0
-                else:
-                    pending.append((board.copy(stack=False), board, pushed, node, path))
-                    pushed = 0
-            except Exception:
-                for _k in range(pushed):
-                    board.pop()
-                raise
-        if pending:
-            try:
-                preds = infer([p[0] for p in pending])
-                for (_, board, pushed, node, path), pred in zip(pending, preds):
-                    backup(path, expand(node, pred))
-            finally:
-                for _, board, pushed, _, _ in pending:
-                    for _k in range(pushed):
-                        board.pop()
+                    try:
+                        while node.children:
+                            move, node = node.select(c_puct, fpu_reduction)
+                            board.push(move)
+                            pushed += 1
+                            path.append(node)
+                        term = node._term
+                        if term is _UNSET:
+                            term = terminal_value(board)
+                            node._term = term
+                        if term is not None:
+                            backup(path, term)
+                        else:
+                            _apply_vloss(path)
+                            vloss_paths.append(path)
+                            nid = id(node)
+                            if nid not in eval_map:
+                                eval_map[nid] = len(pending_eval)
+                                pending_eval.append((board.copy(stack=False), node, path))
+                            else:
+                                dup_paths.append((nid, path))
+                    finally:
+                        for _k in range(pushed):
+                            board.pop()
+            if pending_eval:
+                try:
+                    preds = infer([p[0] for p in pending_eval])
+                except Exception:
+                    for p in vloss_paths:
+                        _revert_vloss(p)
+                    raise
+                for p in vloss_paths:
+                    _revert_vloss(p)
+                values_by_id = {}
+                for (_, node, path), pred in zip(pending_eval, preds):
+                    val = expand(node, pred)
+                    values_by_id[id(node)] = val
+                    backup(path, val)
+                for nid, path in dup_paths:
+                    backup(path, values_by_id[nid])
     result = []
     for legal, root in zip(root_legals, roots):
         if prune_targets:

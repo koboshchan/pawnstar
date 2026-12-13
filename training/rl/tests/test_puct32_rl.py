@@ -52,6 +52,18 @@ def test_search_with_prune_targets_returns_valid_distribution():
     assert 0.0 <= root_q <= 1.0
 
 
+def test_virtual_loss_batched_search_finds_mate_and_preserves_board():
+    b = chess.Board("7k/8/5KQ1/8/8/8/8/8 w - - 0 1")
+    before = b.fen()
+    (legal, pi, root_q), = search([b], _uniform, simulations=64, noise=0.0, return_q=True, leaf_batch=4)
+    assert b.fen() == before
+    assert pi.sum() == pytest.approx(1.0)
+    b2 = b.copy()
+    b2.push(legal[int(pi.argmax())][0])
+    assert b2.is_checkmate()
+    assert root_q > 0.7
+
+
 def test_soft_sf_policy_stays_soft_on_equal_moves():
     b = chess.Board()
     lids = [mid for _, mid in legal_ids(b)]

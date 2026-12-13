@@ -1,0 +1,35 @@
+$ErrorActionPreference = 'Continue'
+
+$py = "F:\pawnstar\pawnstar-train\.venv\Scripts\python.exe"
+$script = "F:\pawnstar\pawnstar-train\training\train_large.py"
+$outDir = "F:\pawnstar\pawnstar-runs\large-v1"
+New-Item -ItemType Directory -Force $outDir | Out-Null
+$logFile = Join-Path $outDir "train_large.log"
+
+$env:PYTHONUNBUFFERED = "1"
+
+& $py -u $script `
+  --config large `
+  --data "F:\pawnstar\dagger-anchor-data" `
+  --teacher "F:\pawnstar\pawnstar-runs\puct32-rl\promoted\round-041-step-0600.pt" `
+  --init-checkpoint "F:\pawnstar\pawnstar-runs\large-v1\init-step-000000000.pt" `
+  --stockfish "F:\pawnstar\tools\stockfish\stockfish\stockfish-windows-x86-64-universal.exe" `
+  --output $outDir `
+  --total-steps 0 `
+  --micro-batch 64 `
+  --accum 4 `
+  --lr 3e-4 `
+  --min-lr 3e-5 `
+  --warmup-steps 2000 `
+  --weight-decay 0.05 `
+  --distill-start 0.60 `
+  --distill-end 0.20 `
+  --distill-anneal-steps 40000 `
+  --value-weight 0.50 `
+  --ema-decay 0.998 `
+  --ema-every 10 `
+  --eval-every 1000 `
+  --save-every 5000 `
+  --elo-every 15000 `
+  --log-every 100 `
+  *>> $logFile

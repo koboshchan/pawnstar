@@ -110,7 +110,7 @@ async function loadNetwork(){
   $('#backend').setAttribute('aria-live','polite');
   render();
   try{
-    const url=new URL('./models/pawnstar-stage013-31bd51960530-int8.onnx',location.href);
+    const url=new URL('./models/pawnstar-puct32-r041-7c9d4134f021-int8.onnx',location.href);
     const result=await rpc({type:'load',url:url.href});
     console.info('Pawnstar model timing',result.timings);window.pawnstarLoadTimings=result.timings;
     ready=true;$('#backend').textContent=result.backend+' · '+SEARCH_SIMULATIONS+'-sim PUCT';

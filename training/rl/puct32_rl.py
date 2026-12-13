@@ -196,22 +196,27 @@ def dual_gate_decision(
     min_h2h32: float = 0.515,
     min_h2h0: float = 0.495,
     max_sf_drop: float = 0.040,
+    kl: float = 0.0,
+    max_kl: float = 0.055,
 ) -> dict:
     """H2H-primary simultaneous promotion gate for BOTH 32-sim PUCT and searchless (0-search).
 
-    Never allows noisy Stockfish RNG to override a head-to-head loss against best.pt.
+    Never allows noisy Stockfish RNG to override a head-to-head loss against best.pt,
+    and blocks KL drift above max_kl on long/infinite RL runs.
     """
     delta_sf32 = cand_sf32 - best_sf32
     delta_sf0 = cand_sf0 - best_sf0
     delta_h2h32 = h2h_32 - 0.5
     delta_h2h0 = h2h_0 - 0.5
     joint_gain = 0.60 * delta_h2h32 + 0.40 * delta_h2h0
+    kl_ok = (max_kl <= 0.0) or (kl <= max_kl)
     promoted = (
         joint_gain >= min_joint_gain
         and h2h_32 >= min_h2h32
         and h2h_0 >= min_h2h0
         and delta_sf32 >= -max_sf_drop
         and delta_sf0 >= -max_sf_drop
+        and kl_ok
     )
     return dict(
         promoted=bool(promoted),
@@ -222,6 +227,8 @@ def dual_gate_decision(
         delta_sf0=round(delta_sf0, 4),
         h2h_32=round(h2h_32, 4),
         h2h_0=round(h2h_0, 4),
+        kl=round(float(kl), 4),
+        kl_ok=bool(kl_ok),
     )
 
 
@@ -968,7 +975,7 @@ def main():
     ap.add_argument("--opening-book", required=True)
     ap.add_argument("--stockfish", required=True)
     ap.add_argument("--output", required=True)
-    ap.add_argument("--duration-hours", type=float, default=24.0)
+    ap.add_argument("--duration-hours", type=float, default=0.0, help="Run duration in hours (<=0 means run indefinitely)")
     ap.add_argument("--max-rounds", type=int, default=0, help="If >0, stop after this many rounds")
     ap.add_argument("--workers", type=int, default=10)
     ap.add_argument("--selfplay-games", type=int, default=96)
@@ -995,6 +1002,7 @@ def main():
     ap.add_argument("--min-h2h32", type=float, default=0.515)
     ap.add_argument("--min-h2h0", type=float, default=0.495)
     ap.add_argument("--max-sf-drop", type=float, default=0.040)
+    ap.add_argument("--max-kl", type=float, default=0.055, help="Hard KL ceiling for promotion (<=0 disables)")
     ap.add_argument("--seed", type=int, default=777)
     args = ap.parse_args()
 
@@ -1024,7 +1032,8 @@ def main():
     print(f"Loaded {len(opening_fens):,} balanced Lichess opening FENs.", flush=True)
     anchor_pool = AnchorPool(Path(args.anchor_data), max_shards=50)
 
-    deadline = time.monotonic() + args.duration_hours * 3600.0
+    deadline = math.inf if args.duration_hours <= 0 else (time.monotonic() + args.duration_hours * 3600.0)
+    dur_label = "unlimited" if math.isinf(deadline) else f"{args.duration_hours:.1f}h"
     sf32_levels = [2300, 2550]
     sf0_levels = [1600, 1900, 2200]
     rounds_done = 0
@@ -1032,7 +1041,7 @@ def main():
 
     print(
         f"\n=== Starting Dual-Mode PUCT-32 + Searchless RL "
-        f"({args.duration_hours:.1f}h, full={args.full_sims}sim/{args.full_frac*100:.0f}%, "
+        f"({dur_label}, full={args.full_sims}sim/{args.full_frac*100:.0f}%, "
         f"fast={args.fast_sims}sim, workers={args.workers}, round={round_num+1}, promos={promotions_total}) ===",
         flush=True,
     )
@@ -1042,8 +1051,8 @@ def main():
             break
         next_round = round_num + 1
         r_t0 = time.monotonic()
-        rem_h = max(0.0, (deadline - r_t0) / 3600.0)
-        print(f"\n==================== ROUND {next_round:03d} ({rem_h:.2f}h remaining) ====================", flush=True)
+        rem_str = "no stop time" if math.isinf(deadline) else f"{max(0.0, (deadline - r_t0) / 3600.0):.2f}h remaining"
+        print(f"\n==================== ROUND {next_round:03d} ({rem_str}) ====================", flush=True)
 
         try:
             # 1. Self-play with KataGo playout cap randomization + policy target pruning
@@ -1138,6 +1147,9 @@ def main():
             best_dec = None
             best_cand_info = None
             for sp in snaps:
+                snap_meta = torch.load(str(sp), map_location="cpu", weights_only=True)
+                snap_kl = float(snap_meta.get("metrics", {}).get("kl", train_metrics.get("kl", 0.0)))
+                del snap_meta
                 cand_model = load_policy_value(str(sp), "cuda", use_ema=True)
                 infer_cand = Network(cand_model, "cuda", batch_size=256)
                 c_h2h32 = _eval_h2h_puct(
@@ -1165,12 +1177,13 @@ def main():
                     best_sf0["total_score"], c_sf0["total_score"], h2h_0=c_h2h0["score"],
                     min_joint_gain=args.min_joint_gain, min_h2h32=args.min_h2h32,
                     min_h2h0=args.min_h2h0, max_sf_drop=args.max_sf_drop,
+                    kl=snap_kl, max_kl=args.max_kl,
                 )
                 print(
                     f"    CAND {sp.name}: H2H32={c_h2h32['score']*100:.1f}% (SF32={c_sf32['total_score']*100:.1f}%, "
                     f"dSF={dec['delta_sf32']*100:+.1f}%) | H2H0={c_h2h0['score']*100:.1f}% "
                     f"(SF0={c_sf0['total_score']*100:.1f}%, dSF={dec['delta_sf0']*100:+.1f}%) | "
-                    f"joint_h2h={dec['joint_gain']*100:+.2f}%",
+                    f"kl={snap_kl:.4f} | joint_h2h={dec['joint_gain']*100:+.2f}%",
                     flush=True,
                 )
                 if best_dec is None or (dec["promoted"], dec["joint_gain"]) > (best_dec["promoted"], best_dec["joint_gain"]):

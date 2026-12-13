@@ -121,3 +121,8 @@ def test_dual_gate_decision_blocks_single_mode_regression():
     # Both H2H improved, but external SF32 collapsed (-6%) -> REJECT (anti-drift guard)!
     d_drift = dual_gate_decision(0.50, 0.44, h2h_32=0.55, best_sf0=0.60, cand_sf0=0.61, h2h_0=0.53)
     assert d_drift["promoted"] is False
+
+    # KL exceeds ceiling (0.070 > 0.055) -> REJECT (blocks long-run KL drift)!
+    d_kl = dual_gate_decision(0.50, 0.53, h2h_32=0.56, best_sf0=0.60, cand_sf0=0.62, h2h_0=0.53, kl=0.070, max_kl=0.055)
+    assert d_kl["promoted"] is False
+    assert d_kl["kl_ok"] is False

@@ -16,14 +16,16 @@ $env:PYTHONUNBUFFERED = "1"
   --stockfish "F:\pawnstar\tools\stockfish\stockfish\stockfish-windows-x86-64-universal.exe" `
   --output $outDir `
   --total-steps 0 `
+  --schedule-steps 160000 `
   --micro-batch 64 `
   --accum 4 `
-  --lr 3e-4 `
-  --min-lr 3e-5 `
-  --warmup-steps 2000 `
+  --mask-workers 6 `
+  --lr 1.5e-4 `
+  --min-lr 1.5e-5 `
+  --warmup-steps 500 `
   --weight-decay 0.05 `
-  --distill-start 0.60 `
-  --distill-end 0.20 `
+  --distill-start 0.50 `
+  --distill-end 0.15 `
   --distill-anneal-steps 40000 `
   --value-weight 0.50 `
   --min-policy-cp -600 `

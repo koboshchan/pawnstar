@@ -6,9 +6,11 @@ export const ORT_WASM_DIR = `${RESOURCE_ORIGIN}/ort/${ORT_VERSION}/`;
 export const ORT_WASM_URL =
   `${ORT_WASM_DIR}ort-wasm-simd-threaded.asyncify.wasm`;
 export const CACHE_NAME = 'pawnstar-ext-resources-v1';
+const MODEL_META_CACHE_KEY = `${RESOURCE_ORIGIN}/__pawnstar_model_meta__.json`;
 
 const FALLBACK_MODEL_BYTES = 55130763;
 const FALLBACK_WASM_BYTES = 28747738;
+const PROGRESS_MIN_INTERVAL_MS = 80;
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
   const controller = new AbortController();
@@ -17,6 +19,40 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
     return await fetch(url, { ...options, signal: controller.signal });
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export async function getCachedModelUrl() {
+  try {
+    if (typeof caches === 'undefined') return null;
+    const cache = await caches.open(CACHE_NAME);
+    const res = await cache.match(MODEL_META_CACHE_KEY);
+    if (!res || !res.ok) return null;
+    const data = await res.json();
+    if (typeof data?.modelUrl === 'string' && data.modelUrl.startsWith(`${RESOURCE_ORIGIN}/models/`)) {
+      // Only fast-path when the model binary itself is already cached locally.
+      const modelHit = await cache.match(data.modelUrl);
+      if (modelHit && modelHit.ok) return data.modelUrl;
+    }
+  } catch {
+    // Ignore cache read failures.
+  }
+  return null;
+}
+
+export async function setCachedModelUrl(modelUrl) {
+  try {
+    if (typeof caches === 'undefined' || !modelUrl) return;
+    const cache = await caches.open(CACHE_NAME);
+    await cache.put(
+      MODEL_META_CACHE_KEY,
+      new Response(JSON.stringify({ modelUrl, updatedAt: Date.now() }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+  } catch {
+    // Ignore cache write failures.
   }
 }
 
@@ -39,7 +75,9 @@ export async function discoverLatestModelUrl() {
     const modelMatch = js.match(/models\/pawnstar-[a-zA-Z0-9._-]+\.onnx/);
     if (!modelMatch) return FALLBACK_MODEL_URL;
 
-    return new URL(modelMatch[0], `${RESOURCE_ORIGIN}/`).href;
+    const discovered = new URL(modelMatch[0], `${RESOURCE_ORIGIN}/`).href;
+    setCachedModelUrl(discovered).catch(() => {});
+    return discovered;
   } catch {
     return FALLBACK_MODEL_URL;
   }
@@ -117,16 +155,32 @@ export async function fetchCachedBytes(url, { fallbackBytes = 0, onProgress, max
 
       if (response.body && typeof response.body.getReader === 'function') {
         const reader = response.body.getReader();
+        let lastProgressAt = 0;
+        let lastProgressPct = -1;
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           chunks.push(value);
           loaded += value.byteLength;
           if (onProgress) {
-            onProgress({ loaded, total: Math.max(total, loaded), cached: false });
+            const denom = Math.max(total, loaded);
+            const pct = denom > 0 ? Math.floor((loaded / denom) * 100) : 0;
+            const now = performance.now();
+            if (
+              loaded >= denom ||
+              now - lastProgressAt >= PROGRESS_MIN_INTERVAL_MS ||
+              pct - lastProgressPct >= 2
+            ) {
+              lastProgressAt = now;
+              lastProgressPct = pct;
+              onProgress({ loaded, total: denom, cached: false });
+            }
           }
         }
         reader.releaseLock();
+        if (onProgress) {
+          onProgress({ loaded, total: Math.max(total, loaded), cached: false });
+        }
       } else {
         const buf = await response.arrayBuffer();
         const arr = new Uint8Array(buf);

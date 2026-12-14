@@ -6,9 +6,12 @@ import {
   DEFAULT_SIMULATIONS,
   DEFAULT_CPUCT,
   DEFAULT_FPU_REDUCTION,
+  DEFAULT_LEAF_BATCH,
 } from '../../web/src/puct.js';
 import {
   discoverLatestModelUrl,
+  getCachedModelUrl,
+  setCachedModelUrl,
   extractModelName,
   fetchModel,
   fetchOrtWasm,
@@ -22,10 +25,17 @@ ort.env.wasm.numThreads = 1;
 ort.env.wasm.simd = true;
 ort.env.logLevel = 'error';
 
+const MAX_EVAL_CACHE = 2048;
+
 let session = null;
 let backend = null;
 let loadedModelUrl = null;
 let wasmLoaded = false;
+
+const evalCache = new Map();
+let tokenBuf = new BigInt64Array(69 * 8);
+let latestAnalyzeSeq = 0;
+let analyzeChain = Promise.resolve();
 
 function postProgress(id, phase, loaded, total, extra = {}) {
   self.postMessage({
@@ -46,7 +56,7 @@ async function createSession(modelBytes) {
       if (adapter) {
         const s = await ort.InferenceSession.create(modelBytes, {
           executionProviders: ['webgpu', 'wasm'],
-          graphOptimizationLevel: 'basic',
+          graphOptimizationLevel: 'all',
           logSeverityLevel: 3,
         });
         return { session: s, backend: 'WebGPU + WASM' };
@@ -63,7 +73,7 @@ async function createSession(modelBytes) {
   try {
     const s = await ort.InferenceSession.create(modelBytes, {
       executionProviders: ['wasm'],
-      graphOptimizationLevel: 'basic',
+      graphOptimizationLevel: 'all',
       logSeverityLevel: 3,
     });
     return { session: s, backend: 'WASM' };
@@ -72,26 +82,66 @@ async function createSession(modelBytes) {
   }
 }
 
-async function loadEngine(id, explicitModelUrl) {
+async function loadEngine(id, explicitModelUrl, force = false) {
+  evalCache.clear();
   postProgress(id, 'discover', 0, 1);
-  const modelUrl = explicitModelUrl || (await discoverLatestModelUrl());
-  const modelName = extractModelName(modelUrl);
 
+  let modelUrl = explicitModelUrl || null;
+  let usedCachedDiscovery = false;
+  if (!modelUrl && !force) {
+    modelUrl = await getCachedModelUrl();
+    usedCachedDiscovery = Boolean(modelUrl);
+  }
+
+  let wasmResult = null;
+  let modelResult = null;
+
+  if (modelUrl) {
+    const modelName = extractModelName(modelUrl);
+    // Load WASM + model concurrently so Cache API reads / network streams overlap.
+    const wasmPromise = wasmLoaded
+      ? Promise.resolve(null)
+      : fetchOrtWasm(({ loaded, total, cached }) => {
+          postProgress(id, 'wasm', loaded, total, { cached, modelName });
+        });
+    const modelPromise = fetchModel(modelUrl, ({ loaded, total, cached }) => {
+      postProgress(id, 'model', loaded, total, { cached, modelName });
+    });
+    [wasmResult, modelResult] = await Promise.all([wasmPromise, modelPromise]);
+  } else {
+    // Overlap model URL discovery (2 HTTP RTTs) with ORT WASM fetch/cache read.
+    const [discoveredUrl, fetchedWasm] = await Promise.all([
+      discoverLatestModelUrl(),
+      wasmLoaded
+        ? Promise.resolve(null)
+        : fetchOrtWasm(({ loaded, total, cached }) => {
+            postProgress(id, 'wasm', loaded, total, { cached });
+          }),
+    ]);
+    modelUrl = discoveredUrl;
+    wasmResult = fetchedWasm;
+    const modelName = extractModelName(modelUrl);
+    modelResult = await fetchModel(modelUrl, ({ loaded, total, cached }) => {
+      postProgress(id, 'model', loaded, total, { cached, modelName });
+    });
+  }
+
+  const modelName = extractModelName(modelUrl);
   let wasmMs = 0;
   let wasmCached = wasmLoaded;
-  if (!wasmLoaded) {
-    const wasmResult = await fetchOrtWasm(({ loaded, total, cached }) => {
-      postProgress(id, 'wasm', loaded, total, { cached, modelName });
-    });
+  if (wasmResult) {
     ort.env.wasm.wasmBinary = wasmResult.bytes.buffer;
     wasmLoaded = true;
     wasmMs = wasmResult.durationMs;
     wasmCached = wasmResult.cached;
   }
 
-  const modelResult = await fetchModel(modelUrl, ({ loaded, total, cached }) => {
-    postProgress(id, 'model', loaded, total, { cached, modelName });
-  });
+  setCachedModelUrl(modelUrl).catch(() => {});
+
+  // If startup fast-pathed from cached discovery, refresh latest model metadata in background for next launch.
+  if (usedCachedDiscovery) {
+    discoverLatestModelUrl().catch(() => {});
+  }
 
   postProgress(id, 'initializing', modelResult.bytes.byteLength, modelResult.bytes.byteLength, {
     cached: modelResult.cached,
@@ -140,8 +190,26 @@ function parseChessPosition(rawFen) {
   }
 }
 
-async function runTokens(tokens) {
-  const input = new ort.Tensor('int64', BigInt64Array.from(tokens, BigInt), [1, 69]);
+function packTokenRows(rows) {
+  const bs = rows.length;
+  const needed = bs * 69;
+  if (tokenBuf.length < needed) {
+    tokenBuf = new BigInt64Array(needed);
+  }
+  const view = tokenBuf.subarray(0, needed);
+  for (let b = 0; b < bs; b++) {
+    const row = rows[b];
+    const base = b * 69;
+    for (let j = 0; j < 69; j++) {
+      view[base + j] = BigInt(row[j]);
+    }
+  }
+  return view;
+}
+
+async function runTokensBatch(rows) {
+  const bs = rows.length;
+  const input = new ort.Tensor('int64', packTokenRows(rows), [bs, 69]);
   let outputs = null;
   try {
     try {
@@ -153,16 +221,23 @@ async function runTokens(tokens) {
       const { bytes } = await fetchModel(loadedModelUrl);
       session = await ort.InferenceSession.create(bytes, {
         executionProviders: ['wasm'],
-        graphOptimizationLevel: 'basic',
+        graphOptimizationLevel: 'all',
         logSeverityLevel: 3,
       });
       backend = 'WASM';
       outputs = await session.run({ tokens: input });
     }
-    return {
-      policy: Float32Array.from(outputs.policy.data),
-      value: Number(outputs.value.data[0]),
-    };
+    const polData = outputs.policy.data;
+    const valData = outputs.value.data;
+    const stride = polData.length / bs;
+    const results = new Array(bs);
+    for (let b = 0; b < bs; b++) {
+      results[b] = {
+        policy: Float32Array.from(polData.subarray(b * stride, (b + 1) * stride)),
+        value: Number(valData[b]),
+      };
+    }
+    return results;
   } finally {
     input.dispose();
     if (outputs) {
@@ -173,8 +248,15 @@ async function runTokens(tokens) {
   }
 }
 
-async function analyzePosition(rawFen, topK = 3, simulations = DEFAULT_SIMULATIONS) {
+async function runTokens(tokens) {
+  return (await runTokensBatch([tokens]))[0];
+}
+
+async function analyzePosition(rawFen, topK = 3, simulations = DEFAULT_SIMULATIONS, seq = 0) {
   if (!session) throw new Error('Engine not loaded');
+  if (seq && seq !== latestAnalyzeSeq) {
+    return { aborted: true };
+  }
   const started = performance.now();
   const { game, literalFen } = parseChessPosition(rawFen);
 
@@ -206,7 +288,16 @@ async function analyzePosition(rawFen, topK = 3, simulations = DEFAULT_SIMULATIO
     fpuReduction: DEFAULT_FPU_REDUCTION,
     rootFen: literalFen,
     topK: Math.max(1, Math.min(5, topK)),
+    evaluateBatch: runTokensBatch,
+    leafBatch: DEFAULT_LEAF_BATCH,
+    evalCache,
+    maxCacheEntries: MAX_EVAL_CACHE,
+    shouldAbort: seq ? () => seq !== latestAnalyzeSeq : null,
   });
+
+  if (searchResult.aborted) {
+    return { aborted: true };
+  }
 
   const topMoves = searchResult.topMoves.map(({ move: _move, ...rest }) => rest);
   const sideWinProb = searchResult.rootWinProb;
@@ -222,34 +313,59 @@ async function analyzePosition(rawFen, topK = 3, simulations = DEFAULT_SIMULATIO
     sideWinProb,
     simulations: searchResult.simulations,
     nodesEvaluated: searchResult.nodesEvaluated,
+    cacheHits: searchResult.cacheHits,
     backend,
     inferenceMs: Math.round(performance.now() - started),
   };
 }
 
-self.onmessage = async ({ data }) => {
+self.onmessage = ({ data }) => {
   const { id, type } = data;
-  try {
-    if (type === 'load') {
-      const info = await loadEngine(id, data.modelUrl);
-      self.postMessage({ id, ready: true, ...info });
-    } else if (type === 'analyze') {
-      const result = await analyzePosition(data.fen, data.topK);
-      self.postMessage({ id, result });
-    } else if (type === 'clearCache') {
-      if (session) {
-        await session.release();
-        session = null;
-      }
-      backend = null;
-      loadedModelUrl = null;
-      wasmLoaded = false;
-      await clearResourceCache();
-      self.postMessage({ id, cleared: true });
-    } else {
-      throw new Error(`Unknown worker message type: ${type}`);
-    }
-  } catch (err) {
-    self.postMessage({ id, error: err?.message || String(err) });
+  if (type === 'analyze') {
+    const seq = ++latestAnalyzeSeq;
+    // Serialize ORT session.run() calls while immediately preempting superseded searches.
+    analyzeChain = analyzeChain
+      .then(async () => {
+        if (seq !== latestAnalyzeSeq) {
+          self.postMessage({ id, aborted: true });
+          return;
+        }
+        const result = await analyzePosition(data.fen, data.topK, data.simulations || DEFAULT_SIMULATIONS, seq);
+        if (result?.aborted) {
+          self.postMessage({ id, aborted: true });
+        } else {
+          self.postMessage({ id, result });
+        }
+      })
+      .catch((err) => {
+        self.postMessage({ id, error: err?.message || String(err) });
+      });
+    return;
   }
+
+  // Serialize load / clearCache after any in-flight ORT run finishes cleanly.
+  latestAnalyzeSeq += 1;
+  analyzeChain = analyzeChain
+    .then(async () => {
+      if (type === 'load') {
+        const info = await loadEngine(id, data.modelUrl, !!data.force);
+        self.postMessage({ id, ready: true, ...info });
+      } else if (type === 'clearCache') {
+        evalCache.clear();
+        if (session) {
+          await session.release();
+          session = null;
+        }
+        backend = null;
+        loadedModelUrl = null;
+        wasmLoaded = false;
+        await clearResourceCache();
+        self.postMessage({ id, cleared: true });
+      } else {
+        throw new Error(`Unknown worker message type: ${type}`);
+      }
+    })
+    .catch((err) => {
+      self.postMessage({ id, error: err?.message || String(err) });
+    });
 };

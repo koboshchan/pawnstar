@@ -1,8 +1,8 @@
-"""Zero-overhead CUDA Graph BF16 inference engine for Pawnstar PolicyValue models.
+"""Zero-overhead CUDA Graph FP16/BF16 & fast CPU inference engine for Pawnstar PolicyValue models.
 
 Eliminates ~160-240 per-eval Python/CUDA kernel launch overheads by rewriting
 PolicyValue blocks with F.scaled_dot_product_attention and capturing bucketed
-CUDA Graphs with pinned-memory H2D/D2H transfers.
+CUDA Graphs with single-DMA packed pinned-memory H2D/D2H transfers and event sync.
 
 Safe for serving (zero training.rl imports).
 """
@@ -14,25 +14,25 @@ from torch import nn
 from torch.nn import functional as F
 
 
-class _FastBlockBF16(nn.Module):
-    def __init__(self, src: nn.TransformerEncoderLayer):
+class _FastBlock(nn.Module):
+    def __init__(self, src: nn.TransformerEncoderLayer, dtype: torch.dtype = torch.bfloat16):
         super().__init__()
         self.heads = src.self_attn.num_heads
         self.dim = src.self_attn.embed_dim
         self.head_dim = self.dim // self.heads
         self.eps = src.norm1.eps
-        self.norm1_w = nn.Parameter(src.norm1.weight.detach().to(torch.bfloat16))
-        self.norm1_b = nn.Parameter(src.norm1.bias.detach().to(torch.bfloat16))
-        self.qkv_w = nn.Parameter(src.self_attn.in_proj_weight.detach().to(torch.bfloat16))
-        self.qkv_b = nn.Parameter(src.self_attn.in_proj_bias.detach().to(torch.bfloat16))
-        self.out_w = nn.Parameter(src.self_attn.out_proj.weight.detach().to(torch.bfloat16))
-        self.out_b = nn.Parameter(src.self_attn.out_proj.bias.detach().to(torch.bfloat16))
-        self.norm2_w = nn.Parameter(src.norm2.weight.detach().to(torch.bfloat16))
-        self.norm2_b = nn.Parameter(src.norm2.bias.detach().to(torch.bfloat16))
-        self.fc1_w = nn.Parameter(src.linear1.weight.detach().to(torch.bfloat16))
-        self.fc1_b = nn.Parameter(src.linear1.bias.detach().to(torch.bfloat16))
-        self.fc2_w = nn.Parameter(src.linear2.weight.detach().to(torch.bfloat16))
-        self.fc2_b = nn.Parameter(src.linear2.bias.detach().to(torch.bfloat16))
+        self.norm1_w = nn.Parameter(src.norm1.weight.detach().to(dtype))
+        self.norm1_b = nn.Parameter(src.norm1.bias.detach().to(dtype))
+        self.qkv_w = nn.Parameter(src.self_attn.in_proj_weight.detach().to(dtype))
+        self.qkv_b = nn.Parameter(src.self_attn.in_proj_bias.detach().to(dtype))
+        self.out_w = nn.Parameter(src.self_attn.out_proj.weight.detach().to(dtype))
+        self.out_b = nn.Parameter(src.self_attn.out_proj.bias.detach().to(dtype))
+        self.norm2_w = nn.Parameter(src.norm2.weight.detach().to(dtype))
+        self.norm2_b = nn.Parameter(src.norm2.bias.detach().to(dtype))
+        self.fc1_w = nn.Parameter(src.linear1.weight.detach().to(dtype))
+        self.fc1_b = nn.Parameter(src.linear1.bias.detach().to(dtype))
+        self.fc2_w = nn.Parameter(src.linear2.weight.detach().to(dtype))
+        self.fc2_b = nn.Parameter(src.linear2.bias.detach().to(dtype))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         z = F.layer_norm(x, (self.dim,), self.norm1_w, self.norm1_b, self.eps)
@@ -45,64 +45,81 @@ class _FastBlockBF16(nn.Module):
         return x + F.linear(F.gelu(F.linear(z, self.fc1_w, self.fc1_b)), self.fc2_w, self.fc2_b)
 
 
-class FastPolicyValueBF16(nn.Module):
-    """Exact BF16 rewrite of PolicyValue with zero autocast/nested-tensor dispatch overhead."""
+class FastPolicyValue(nn.Module):
+    """Exact FP16/BF16/FP32 rewrite of PolicyValue with zero autocast/nested-tensor overhead."""
 
-    def __init__(self, src: nn.Module):
+    def __init__(self, src: nn.Module, dtype: torch.dtype = torch.bfloat16):
         super().__init__()
+        self.dtype = dtype
         self.dim = src.config.width
         self.eps = src.norm.eps
-        self.token_w = nn.Parameter(src.token.weight.detach().to(torch.bfloat16))
-        self.pos = nn.Parameter(src.position.detach().to(torch.bfloat16))
-        self.blocks = nn.ModuleList([_FastBlockBF16(b) for b in src.blocks])
-        self.norm_w = nn.Parameter(src.norm.weight.detach().to(torch.bfloat16))
-        self.norm_b = nn.Parameter(src.norm.bias.detach().to(torch.bfloat16))
-        self.pol_w = nn.Parameter(src.policy.weight.detach().to(torch.bfloat16))
-        self.pol_b = nn.Parameter(src.policy.bias.detach().to(torch.bfloat16))
-        self.val_w = nn.Parameter(src.value.weight.detach().to(torch.bfloat16))
-        self.val_b = nn.Parameter(src.value.bias.detach().to(torch.bfloat16))
+        self.token_w = nn.Parameter(src.token.weight.detach().to(dtype))
+        self.pos = nn.Parameter(src.position.detach().to(dtype))
+        self.blocks = nn.ModuleList([_FastBlock(b, dtype=dtype) for b in src.blocks])
+        self.norm_w = nn.Parameter(src.norm.weight.detach().to(dtype))
+        self.norm_b = nn.Parameter(src.norm.bias.detach().to(dtype))
+        # Fuse policy (1968) + value (1) heads into a single 1969-output linear projection
+        # so both heads compute in one GEMM and transfer in one contiguous D2H memcpy.
+        head_w = torch.cat([src.policy.weight.detach(), src.value.weight.detach()], dim=0).to(dtype)
+        head_b = torch.cat([src.policy.bias.detach(), src.value.bias.detach()], dim=0).to(dtype)
+        self.head_w = nn.Parameter(head_w)
+        self.head_b = nn.Parameter(head_b)
 
-    def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward_packed(self, tokens: torch.Tensor) -> torch.Tensor:
         x = F.embedding(tokens, self.token_w) + self.pos
         for block in self.blocks:
             x = block(x)
         x = F.layer_norm(x, (self.dim,), self.norm_w, self.norm_b, self.eps).mean(dim=1)
-        logits = F.linear(x, self.pol_w, self.pol_b).float()
-        value_logits = F.linear(x, self.val_w, self.val_b).squeeze(-1).float()
-        return logits, value_logits
+        out = F.linear(x, self.head_w, self.head_b)
+        return out if out.dtype == torch.float32 else out.float()
+
+    def forward(self, tokens: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        out = self.forward_packed(tokens)
+        return out[:, :1968], out[:, 1968]
+
+
+class FastPolicyValueBF16(FastPolicyValue):
+    """Backwards-compatible BF16 FastPolicyValue."""
+
+    def __init__(self, src: nn.Module):
+        super().__init__(src, dtype=torch.bfloat16)
 
 
 class _CapturedGraph:
-    def __init__(self, fast_model: nn.Module, batch_size: int, device: torch.device):
+    def __init__(self, fast_model: FastPolicyValue, batch_size: int, device: torch.device):
         self.bs = batch_size
+        self.device = device
         self.static_x = torch.ones((batch_size, 69), dtype=torch.long, device=device)
-        self.host_x = torch.empty((batch_size, 69), dtype=torch.long, pin_memory=True)
-        self.host_pol = torch.empty((batch_size, 1968), dtype=torch.float32, pin_memory=True)
-        self.host_val = torch.empty((batch_size,), dtype=torch.float32, pin_memory=True)
+        self.host_x = torch.ones((batch_size, 69), dtype=torch.long, pin_memory=True)
+        self.host_out = torch.empty((batch_size, 1969), dtype=torch.float32, pin_memory=True)
+        self._host_x_np = self.host_x.numpy()
+        self._host_out_np = self.host_out.numpy()
+        self._done_event = torch.cuda.Event()
 
         stream = torch.cuda.Stream(device=device)
         stream.wait_stream(torch.cuda.current_stream(device=device))
         with torch.cuda.stream(stream), torch.inference_mode():
             for _ in range(3):
-                self.static_pol, self.static_val = fast_model(self.static_x)
+                self.static_out = fast_model.forward_packed(self.static_x)
         torch.cuda.current_stream(device=device).wait_stream(stream)
         torch.cuda.synchronize(device=device)
 
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph), torch.inference_mode():
-            self.static_pol, self.static_val = fast_model(self.static_x)
+            self.static_out = fast_model.forward_packed(self.static_x)
         torch.cuda.synchronize(device=device)
 
     def run(self, tokens_np: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
-        self.host_x[:n].copy_(torch.from_numpy(tokens_np[:n]))
-        if n < self.bs:
-            self.host_x[n:self.bs].fill_(1)
-        self.static_x.copy_(self.host_x, non_blocking=True)
+        self._host_x_np[:n] = tokens_np[:n]
+        # Rows are independent and unused slots in static_x already hold valid token IDs (>=1),
+        # so we only H2D-copy the active prefix [:n].
+        self.static_x[:n].copy_(self.host_x[:n], non_blocking=True)
         self.graph.replay()
-        self.host_pol[:n].copy_(self.static_pol[:n], non_blocking=True)
-        self.host_val[:n].copy_(self.static_val[:n], non_blocking=True)
-        torch.cuda.synchronize()
-        return self.host_pol[:n].numpy().copy(), self.host_val[:n].numpy().copy()
+        self.host_out[:n].copy_(self.static_out[:n], non_blocking=True)
+        self._done_event.record()
+        self._done_event.synchronize()
+        out = self._host_out_np[:n].copy()
+        return out[:, :1968], out[:, 1968]
 
 
 class CudaGraphEngine:
@@ -110,11 +127,19 @@ class CudaGraphEngine:
 
     DEFAULT_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 
-    def __init__(self, src_model: nn.Module, device: str | torch.device = "cuda", buckets=None, prewarm=(1,)):
+    def __init__(
+        self,
+        src_model: nn.Module,
+        device: str | torch.device = "cuda",
+        buckets=None,
+        prewarm=(1,),
+        dtype: torch.dtype = torch.bfloat16,
+    ):
         self.device = torch.device(device)
         if self.device.type != "cuda":
             raise ValueError("CudaGraphEngine requires a CUDA device")
-        self.fast_model = FastPolicyValueBF16(src_model).to(self.device).eval().requires_grad_(False)
+        self.dtype = dtype
+        self.fast_model = FastPolicyValue(src_model, dtype=dtype).to(self.device).eval().requires_grad_(False)
         self.buckets = tuple(sorted(buckets or self.DEFAULT_BUCKETS))
         self.max_bucket = self.buckets[-1]
         self._graphs: dict[int, _CapturedGraph] = {}

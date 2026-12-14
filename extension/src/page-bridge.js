@@ -11,12 +11,19 @@
   const EXT_SOURCE = 'pawnstar-ext';
   const PAGE_SOURCE = 'pawnstar-page';
   let hookedGame = null;
+  let cachedBoard = null;
+  let lastEmittedSig = null;
+  let emitQueued = false;
 
   function findBoardElement() {
+    if (cachedBoard && cachedBoard.isConnected) {
+      return cachedBoard;
+    }
     const candidates = document.querySelectorAll('wc-chess-board, chess-board');
     let best = null;
     let bestArea = 0;
-    for (const el of candidates) {
+    for (let i = 0; i < candidates.length; i++) {
+      const el = candidates[i];
       const rect = el.getBoundingClientRect();
       const area = rect.width * rect.height;
       if (rect.width >= 120 && rect.height >= 120 && area > bestArea) {
@@ -24,7 +31,8 @@
         bestArea = area;
       }
     }
-    return best || candidates[0] || null;
+    cachedBoard = best || candidates[0] || null;
+    return cachedBoard;
   }
 
   function normalizeColor(value) {
@@ -100,24 +108,36 @@
     };
   }
 
-  function emitBoardState() {
+  function emitBoardState(force = false) {
+    const payload = readBoardState();
+    const sig = `${payload.found ? 1 : 0}|${payload.fen || ''}|${payload.turn || ''}|${payload.playingAs || ''}|${payload.flipped ? 1 : 0}|${payload.gameOver ? 1 : 0}`;
+    if (!force && sig === lastEmittedSig) return;
+    lastEmittedSig = sig;
     window.postMessage(
       {
         source: PAGE_SOURCE,
         type: 'board-state',
-        payload: readBoardState(),
+        payload,
       },
       '*'
     );
   }
 
+  function scheduleEmit() {
+    if (emitQueued) return;
+    emitQueued = true;
+    queueMicrotask(() => {
+      emitQueued = false;
+      emitBoardState(false);
+    });
+  }
+
   function attachGameHooks(game) {
     if (!game || hookedGame === game || typeof game.on !== 'function') return;
     hookedGame = game;
-    const notify = () => setTimeout(emitBoardState, 16);
     for (const eventName of ['Move', 'ResetPosition', 'ModeChanged', 'UpdateOptions', 'Load']) {
       try {
-        game.on(eventName, notify);
+        game.on(eventName, scheduleEmit);
       } catch {
         // Event name unsupported on this board version; ignore.
       }
@@ -236,12 +256,12 @@
     const msg = event.data;
     if (!msg || msg.source !== EXT_SOURCE) return;
     if (msg.type === 'query-board') {
-      emitBoardState();
+      emitBoardState(true);
     } else if (msg.type === 'execute-move' && msg.payload) {
       executeMove(msg.payload);
     }
   });
 
   // Emit initial state shortly after mount in case content.js queried before bridge loaded.
-  setTimeout(emitBoardState, 150);
+  queueMicrotask(() => emitBoardState(true));
 })();

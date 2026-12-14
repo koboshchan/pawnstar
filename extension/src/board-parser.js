@@ -82,12 +82,73 @@ export function hasBothKings(grid) {
 }
 
 /**
- * Validates that a FEN piece-placement string parses to an 8x8 board with both kings.
+ * Validates that a FEN piece-placement string represents an 8x8 board with both kings.
+ * Single-pass zero-allocation scan.
  */
 export function isValidPlacement(placement) {
-  if (typeof placement !== 'string') return false;
-  const grid = placementToGrid(placement);
-  return hasBothKings(grid);
+  if (typeof placement !== 'string' || placement.length < 15) return false;
+  let ranks = 1;
+  let files = 0;
+  let whiteKings = 0;
+  let blackKings = 0;
+  for (let i = 0; i < placement.length; i++) {
+    const ch = placement.charCodeAt(i);
+    if (ch === 47) { // '/'
+      if (files !== 8) return false;
+      ranks++;
+      files = 0;
+    } else if (ch >= 49 && ch <= 56) { // '1'..'8'
+      files += ch - 48;
+      if (files > 8) return false;
+    } else {
+      if (ch === 75) whiteKings++;       // 'K'
+      else if (ch === 107) blackKings++; // 'k'
+      else if (
+        ch !== 80 && ch !== 78 && ch !== 66 && ch !== 82 && ch !== 81 && // P N B R Q
+        ch !== 112 && ch !== 110 && ch !== 98 && ch !== 114 && ch !== 113 // p n b r q
+      ) {
+        return false;
+      }
+      files++;
+      if (files > 8) return false;
+    }
+  }
+  return ranks === 8 && files === 8 && whiteKings === 1 && blackKings === 1;
+}
+
+/**
+ * Normalizes a FEN string for caching: strips halfmove/fullmove when halfmove < 68
+ * (cannot trigger the 50-move draw rule within a 32-sim PUCT search).
+ */
+export function normalizeFenCacheKey(fen) {
+  if (typeof fen !== 'string') return '';
+  const parts = fen.trim().split(/\s+/);
+  if (parts.length < 4) return fen.trim();
+  const halfmove = Number(parts[4]) || 0;
+  if (halfmove >= 68) {
+    return `${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]} ${halfmove}`;
+  }
+  return `${parts[0]} ${parts[1]} ${parts[2]} ${parts[3]}`;
+}
+
+/**
+ * Fast O(1) check for whether a piece is currently being dragged on the board.
+ */
+export function isBoardDragging(boardEl) {
+  if (!boardEl) return false;
+  const root = boardEl.shadowRoot || boardEl;
+  return Boolean(root.querySelector?.('.piece.dragging'));
+}
+
+function parseSquareClass(cls) {
+  if (cls.length === 9 && cls.startsWith('square-')) {
+    const f = cls.charCodeAt(7) - 48;
+    const r = cls.charCodeAt(8) - 48;
+    if (f >= 1 && f <= 8 && r >= 1 && r <= 8) {
+      return (f << 4) | r;
+    }
+  }
+  return 0;
 }
 
 /**
@@ -114,47 +175,52 @@ export function parsePiecesToGrid(pieces) {
 /**
  * Extracts piece tokens and highlighted squares from a Chess.com board DOM element.
  */
-export function readDomBoardSnapshot(boardEl) {
+export function readDomBoardSnapshot(boardEl, { includeHighlights = true } = {}) {
   if (!boardEl) return null;
 
   const root = boardEl.shadowRoot || boardEl;
   const pieceEls = root.querySelectorAll('.piece');
-  const pieces = [];
-  let dragging = false;
+  const grid = Array.from({ length: 8 }, () => Array(8).fill(null));
+  let count = 0;
+  let whiteKings = 0;
+  let blackKings = 0;
 
-  for (const el of pieceEls) {
-    if (el.classList.contains('dragging')) {
-      dragging = true;
+  for (let i = 0; i < pieceEls.length; i++) {
+    const el = pieceEls[i];
+    const cl = el.classList;
+    if (cl.contains('dragging')) {
+      return { grid: null, placement: null, highlights: [], flipped: false, dragging: true };
     }
-    let pieceCode = null;
-    let file = 0;
-    let rank = 0;
-    for (const cls of el.classList) {
-      if (PIECE_CLASS_TO_FEN[cls]) {
-        pieceCode = cls;
-      } else if (cls.startsWith('square-')) {
-        const m = cls.match(/^square-([1-8])([1-8])$/);
-        if (m) {
-          file = Number(m[1]);
-          rank = Number(m[2]);
-        }
+    let fenChar = null;
+    let sqPacked = 0;
+    for (const cls of cl) {
+      if (!fenChar && cls.length === 2) {
+        const mapped = PIECE_CLASS_TO_FEN[cls];
+        if (mapped) fenChar = mapped;
+      } else if (!sqPacked) {
+        sqPacked = parseSquareClass(cls);
       }
     }
-    if (pieceCode && file && rank) {
-      pieces.push({ pieceCode, file, rank });
+    if (fenChar && sqPacked) {
+      const fileIdx = (sqPacked >> 4) - 1;
+      const rankIdx = 8 - (sqPacked & 0xf);
+      grid[rankIdx][fileIdx] = fenChar;
+      count++;
+      if (fenChar === 'K') whiteKings++;
+      else if (fenChar === 'k') blackKings++;
     }
   }
 
-  const grid = parsePiecesToGrid(pieces);
-  if (!grid) return null;
+  if (count < 2 || whiteKings !== 1 || blackKings !== 1) return null;
 
   const highlights = [];
-  for (const el of root.querySelectorAll('.highlight')) {
-    for (const cls of el.classList) {
-      if (cls.startsWith('square-')) {
-        const m = cls.match(/^square-([1-8])([1-8])$/);
-        if (m) {
-          highlights.push({ file: Number(m[1]), rank: Number(m[2]) });
+  if (includeHighlights) {
+    const hlEls = root.querySelectorAll('.highlight');
+    for (let i = 0; i < hlEls.length; i++) {
+      for (const cls of hlEls[i].classList) {
+        const sqPacked = parseSquareClass(cls);
+        if (sqPacked) {
+          highlights.push({ file: sqPacked >> 4, rank: sqPacked & 0xf });
         }
       }
     }
@@ -166,7 +232,7 @@ export function readDomBoardSnapshot(boardEl) {
     placement: gridToPlacement(grid),
     highlights,
     flipped,
-    dragging,
+    dragging: false,
   };
 }
 
@@ -392,20 +458,24 @@ export function computeArrowGeometry(fromSq, toSq, flipped = false, scale = 1) {
   const neckX = tipX - ux * headLength;
   const neckY = tipY - uy * headLength;
 
-  const points = [
-    [sx + px * shaftHalf, sy + py * shaftHalf],
-    [neckX + px * shaftHalf, neckY + py * shaftHalf],
-    [neckX + px * headHalf, neckY + py * headHalf],
-    [tipX, tipY],
-    [neckX - px * headHalf, neckY - py * headHalf],
-    [neckX - px * shaftHalf, neckY - py * shaftHalf],
-    [sx - px * shaftHalf, sy - py * shaftHalf],
-  ];
+  const p0x = sx + px * shaftHalf, p0y = sy + py * shaftHalf;
+  const p1x = neckX + px * shaftHalf, p1y = neckY + py * shaftHalf;
+  const p2x = neckX + px * headHalf, p2y = neckY + py * headHalf;
+  const p4x = neckX - px * headHalf, p4y = neckY - py * headHalf;
+  const p5x = neckX - px * shaftHalf, p5y = neckY - py * shaftHalf;
+  const p6x = sx - px * shaftHalf, p6y = sy - py * shaftHalf;
 
   return {
     start,
     end,
-    polygonPoints: points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' '),
+    polygonPoints:
+      `${p0x.toFixed(1)},${p0y.toFixed(1)} ` +
+      `${p1x.toFixed(1)},${p1y.toFixed(1)} ` +
+      `${p2x.toFixed(1)},${p2y.toFixed(1)} ` +
+      `${tipX.toFixed(1)},${tipY.toFixed(1)} ` +
+      `${p4x.toFixed(1)},${p4y.toFixed(1)} ` +
+      `${p5x.toFixed(1)},${p5y.toFixed(1)} ` +
+      `${p6x.toFixed(1)},${p6y.toFixed(1)}`,
     labelX: (sx + neckX) / 2,
     labelY: (sy + neckY) / 2,
   };

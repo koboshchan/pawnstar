@@ -16,6 +16,8 @@ import {
   computeArrowGeometry,
   computeAutoMoveDelay,
   isValidPlacement,
+  isBoardDragging,
+  normalizeFenCacheKey,
 } from '../src/board-parser.js';
 import {
   ORT_WASM_URL,
@@ -154,6 +156,25 @@ test('parsePiecesToGrid and isValidPlacement reject transient snapshots missing 
   assert.equal(isValidPlacement('rnbq1bnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR'), false);
   assert.equal(isValidPlacement('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQ1BNR'), false);
   assert.equal(isValidPlacement('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR'), true);
+  assert.equal(isValidPlacement('rnbqkbnr/pppppppp/9/8/8/8/PPPPPPPP/RNBQKBNR'), false);
+  assert.equal(isValidPlacement('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBXR'), false);
+});
+
+test('normalizeFenCacheKey strips move counters below 50-move threshold and preserves >=68', () => {
+  assert.equal(
+    normalizeFenCacheKey('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1'),
+    'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3'
+  );
+  assert.equal(
+    normalizeFenCacheKey('rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 12 24'),
+    'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3'
+  );
+  assert.equal(
+    normalizeFenCacheKey('8/8/4k3/8/8/4K3/8/R7 w - - 70 60'),
+    '8/8/4k3/8/8/4K3/8/R7 w - - 70'
+  );
+  assert.equal(isBoardDragging({ querySelector: (sel) => (sel === '.piece.dragging' ? {} : null) }), true);
+  assert.equal(isBoardDragging({ querySelector: () => null }), false);
 });
 
 test('computeAutoMoveDelay applies delay ± randomizer and clamps to 0 ms', () => {

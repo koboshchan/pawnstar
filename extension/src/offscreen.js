@@ -1,11 +1,16 @@
-const MAX_CACHE_ENTRIES = 128;
+import { normalizeFenCacheKey } from './board-parser.js';
+
+const MAX_CACHE_ENTRIES = 256;
+const PROGRESS_BROADCAST_MS = 80;
 
 let worker = null;
 const pendingRpc = new Map();
 const fenCache = new Map();
+const inFlightAnalyses = new Map();
 
 let nextRpcId = 0;
 let loadPromise = null;
+let lastProgressBroadcastAt = 0;
 let engineStatus = {
   state: 'idle', // idle | loading | ready | error
   phase: null,
@@ -19,7 +24,14 @@ let engineStatus = {
   error: null,
 };
 
-function broadcastStatus() {
+function broadcastStatus(force = true) {
+  if (!force) {
+    const now = performance.now();
+    if (now - lastProgressBroadcastAt < PROGRESS_BROADCAST_MS) return;
+    lastProgressBroadcastAt = now;
+  } else {
+    lastProgressBroadcastAt = performance.now();
+  }
   chrome.runtime.sendMessage({ type: 'engine-status', status: engineStatus }).catch(() => {});
 }
 
@@ -28,6 +40,7 @@ function rejectPending(message) {
     entry.reject(new Error(message));
   }
   pendingRpc.clear();
+  inFlightAnalyses.clear();
 }
 
 function spawnWorker() {
@@ -38,6 +51,7 @@ function spawnWorker() {
   worker = new Worker(new URL('./engine.worker.js', import.meta.url), { type: 'module' });
   worker.onmessage = ({ data }) => {
     if (data.progress) {
+      const phaseChanged = data.phase !== engineStatus.phase;
       engineStatus = {
         ...engineStatus,
         state: 'loading',
@@ -48,7 +62,7 @@ function spawnWorker() {
         modelName: data.modelName || engineStatus.modelName,
         error: null,
       };
-      broadcastStatus();
+      broadcastStatus(phaseChanged);
       return;
     }
 
@@ -62,7 +76,7 @@ function spawnWorker() {
   worker.onerror = (err) => {
     const message = err?.message || 'Engine worker crashed';
     engineStatus = { ...engineStatus, state: 'error', error: message };
-    broadcastStatus();
+    broadcastStatus(true);
     rejectPending(message);
   };
 }
@@ -99,9 +113,9 @@ async function ensureLoaded(force = false) {
     total: 0,
     error: null,
   };
-  broadcastStatus();
+  broadcastStatus(true);
 
-  loadPromise = rpc({ type: 'load' })
+  loadPromise = rpc({ type: 'load', force })
     .then((info) => {
       engineStatus = {
         state: 'ready',
@@ -115,7 +129,7 @@ async function ensureLoaded(force = false) {
         timings: info.timings,
         error: null,
       };
-      broadcastStatus();
+      broadcastStatus(true);
       return engineStatus;
     })
     .catch((err) => {
@@ -124,7 +138,7 @@ async function ensureLoaded(force = false) {
         state: 'error',
         error: err?.message || String(err),
       };
-      broadcastStatus();
+      broadcastStatus(true);
       throw err;
     })
     .finally(() => {
@@ -137,22 +151,39 @@ async function ensureLoaded(force = false) {
 async function analyze(fen, topK = 3) {
   await ensureLoaded(false);
 
-  const cacheKey = `${fen}|${topK}`;
+  const normKey = normalizeFenCacheKey(fen);
+  const cacheKey = `${normKey}|${topK}`;
   if (fenCache.has(cacheKey)) {
     const cached = fenCache.get(cacheKey);
     // Refresh LRU order
     fenCache.delete(cacheKey);
     fenCache.set(cacheKey, cached);
-    return { ...cached, fromCache: true };
+    return { result: { ...cached, fen, fromCache: true } };
   }
 
-  const { result } = await rpc({ type: 'analyze', fen, topK });
-  fenCache.set(cacheKey, result);
-  if (fenCache.size > MAX_CACHE_ENTRIES) {
-    const oldest = fenCache.keys().next().value;
-    fenCache.delete(oldest);
+  if (inFlightAnalyses.has(cacheKey)) {
+    return inFlightAnalyses.get(cacheKey);
   }
-  return result;
+
+  const promise = rpc({ type: 'analyze', fen, topK })
+    .then((reply) => {
+      if (reply?.aborted) {
+        return { aborted: true };
+      }
+      const result = reply.result;
+      fenCache.set(cacheKey, result);
+      if (fenCache.size > MAX_CACHE_ENTRIES) {
+        const oldest = fenCache.keys().next().value;
+        fenCache.delete(oldest);
+      }
+      return { result };
+    })
+    .finally(() => {
+      inFlightAnalyses.delete(cacheKey);
+    });
+
+  inFlightAnalyses.set(cacheKey, promise);
+  return promise;
 }
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -167,10 +198,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         ensureLoaded(!!message.force).catch(() => {});
         sendResponse({ ok: true, status: engineStatus });
       } else if (message.action === 'analyze') {
-        const result = await analyze(message.fen, message.topK);
-        sendResponse({ ok: true, result, status: engineStatus });
+        const out = await analyze(message.fen, message.topK);
+        if (out?.aborted) {
+          sendResponse({ ok: false, aborted: true, status: engineStatus });
+        } else {
+          sendResponse({ ok: true, result: out.result, status: engineStatus });
+        }
       } else if (message.action === 'clearCache') {
         fenCache.clear();
+        inFlightAnalyses.clear();
         await rpc({ type: 'clearCache' });
         engineStatus = {
           state: 'idle',
@@ -184,7 +220,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           timings: null,
           error: null,
         };
-        broadcastStatus();
+        broadcastStatus(true);
         sendResponse({ ok: true, status: engineStatus });
       } else {
         sendResponse({ ok: false, error: `Unknown offscreen action: ${message.action}` });

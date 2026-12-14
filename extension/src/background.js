@@ -2,6 +2,7 @@ const OFFSCREEN_PATH = 'offscreen.html';
 const chessTabIds = new Set();
 
 let creatingOffscreen = null;
+let offscreenReady = false;
 let latestStatus = {
   state: 'idle',
   phase: null,
@@ -16,15 +17,22 @@ let latestStatus = {
 };
 
 async function ensureOffscreenDocument() {
+  if (offscreenReady) return;
   const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_PATH);
   if (typeof chrome.runtime.getContexts === 'function') {
     const existing = await chrome.runtime.getContexts({
       contextTypes: ['OFFSCREEN_DOCUMENT'],
       documentUrls: [offscreenUrl],
     });
-    if (existing.length > 0) return;
+    if (existing.length > 0) {
+      offscreenReady = true;
+      return;
+    }
   } else if (typeof chrome.offscreen.hasDocument === 'function') {
-    if (await chrome.offscreen.hasDocument()) return;
+    if (await chrome.offscreen.hasDocument()) {
+      offscreenReady = true;
+      return;
+    }
   }
 
   if (creatingOffscreen) {
@@ -39,6 +47,9 @@ async function ensureOffscreenDocument() {
       justification:
         'Run Pawnstar ONNX Runtime WebGPU/WASM neural inference locally in a Web Worker using resources from chess.kjt.lol.',
     })
+    .then(() => {
+      offscreenReady = true;
+    })
     .finally(() => {
       creatingOffscreen = null;
     });
@@ -48,25 +59,43 @@ async function ensureOffscreenDocument() {
 
 async function sendToOffscreen(action, payload = {}) {
   await ensureOffscreenDocument();
-  const response = await chrome.runtime.sendMessage({
-    target: 'offscreen',
-    action,
-    ...payload,
-  });
+  let response;
+  try {
+    response = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      action,
+      ...payload,
+    });
+  } catch (err) {
+    // Offscreen document may have been recycled by Chrome; recreate once and retry.
+    offscreenReady = false;
+    await ensureOffscreenDocument();
+    response = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      action,
+      ...payload,
+    });
+  }
   if (response?.status) {
     latestStatus = response.status;
   }
   return response;
 }
 
-async function getTargetTabIds() {
+async function getTargetTabIds(useCachedOnly = false) {
+  if (useCachedOnly && chessTabIds.size > 0) {
+    return new Set(chessTabIds);
+  }
   const ids = new Set(chessTabIds);
   try {
     const tabs = await chrome.tabs.query({
       url: ['https://www.chess.com/*', 'https://chess.com/*'],
     });
     for (const tab of tabs) {
-      if (tab.id !== undefined) ids.add(tab.id);
+      if (tab.id !== undefined) {
+        ids.add(tab.id);
+        chessTabIds.add(tab.id);
+      }
     }
   } catch {
     // Ignore tab query errors.
@@ -76,8 +105,9 @@ async function getTargetTabIds() {
 
 async function broadcastStatusToTabs(status) {
   const becameReady = latestStatus?.state !== 'ready' && status?.state === 'ready';
+  const isProgressTick = status?.state === 'loading' && latestStatus?.state === 'loading';
   latestStatus = status;
-  const ids = await getTargetTabIds();
+  const ids = await getTargetTabIds(isProgressTick);
   for (const tabId of ids) {
     chrome.tabs.sendMessage(tabId, { type: 'engine-status', status }).catch(() => {
       chessTabIds.delete(tabId);

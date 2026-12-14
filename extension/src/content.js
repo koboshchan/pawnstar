@@ -6,6 +6,8 @@ import {
   squareToCenter,
   computeAutoMoveDelay,
   isValidPlacement,
+  isBoardDragging,
+  normalizeFenCacheKey,
 } from './board-parser.js';
 
 const DEFAULT_SETTINGS = {
@@ -18,6 +20,8 @@ const DEFAULT_SETTINGS = {
   autoMoveDelayMs: 400,
   autoMoveRandomizerMs: 150,
 };
+
+const MAX_LOCAL_CACHE = 64;
 
 const ARROW_STYLES = [
   {
@@ -49,8 +53,10 @@ let settings = { ...DEFAULT_SETTINGS };
 let boardEl = null;
 let overlayRoot = null;
 let svgEl = null;
+let arrowsLayerEl = null;
 let hudEl = null;
 let evalBarEl = null;
+let uiRefs = null;
 let boardObserver = null;
 let resizeObserver = null;
 
@@ -66,11 +72,33 @@ let engineStatus = { state: 'idle' };
 let loadTriggered = false;
 
 let syncTimer = null;
+let positionRaf = null;
+let lastRectSig = '';
+let lastArrowSig = '';
 let autoMoveTimer = null;
 let pendingAutoMoveFen = null;
 let pendingAutoMoveDelay = null;
 let lastAutoMovedFen = null;
 let requestSeq = 0;
+
+const localAnalysisCache = new Map();
+
+function localCacheGet(key) {
+  const hit = localAnalysisCache.get(key);
+  if (hit !== undefined) {
+    localAnalysisCache.delete(key);
+    localAnalysisCache.set(key, hit);
+  }
+  return hit;
+}
+
+function localCacheSet(key, value) {
+  localAnalysisCache.set(key, value);
+  if (localAnalysisCache.size > MAX_LOCAL_CACHE) {
+    const oldest = localAnalysisCache.keys().next().value;
+    localAnalysisCache.delete(oldest);
+  }
+}
 
 function cancelAutoMove() {
   if (autoMoveTimer) {
@@ -179,6 +207,28 @@ function ensureOverlayMounted() {
   svgEl.setAttribute('viewBox', '0 0 800 800');
   svgEl.setAttribute('class', 'pawnstar-svg');
 
+  // Mount persistent <defs> once so arrow updates never recreate SVG filter state.
+  const defs = createSvgEl('defs');
+  const filter = createSvgEl('filter', {
+    id: 'pawnstar-arrow-shadow',
+    x: '-20%',
+    y: '-20%',
+    width: '140%',
+    height: '140%',
+  });
+  filter.append(
+    createSvgEl('feDropShadow', {
+      dx: '0',
+      dy: '3',
+      stdDeviation: '3.5',
+      'flood-color': '#091410',
+      'flood-opacity': '0.42',
+    })
+  );
+  defs.append(filter);
+  arrowsLayerEl = createSvgEl('g', { class: 'pawnstar-arrows-layer' });
+  svgEl.append(defs, arrowsLayerEl);
+
   hudEl = document.createElement('div');
   hudEl.className = 'pawnstar-hud';
   hudEl.innerHTML = `
@@ -195,6 +245,17 @@ function ensureOverlayMounted() {
     </div>
   `;
 
+  uiRefs = {
+    evalFillEl: evalBarEl.querySelector('.pawnstar-eval-fill'),
+    dotEl: hudEl.querySelector('.pawnstar-dot'),
+    moveEl: hudEl.querySelector('.pawnstar-move'),
+    probEl: hudEl.querySelector('.pawnstar-prob'),
+    evalEl: hudEl.querySelector('.pawnstar-eval'),
+    progWrap: hudEl.querySelector('.pawnstar-progress'),
+    progFill: hudEl.querySelector('.pawnstar-progress-fill'),
+    progText: hudEl.querySelector('.pawnstar-progress-text'),
+  };
+
   hudEl.querySelector('.pawnstar-toggle').addEventListener('click', (e) => {
     e.stopPropagation();
     const nextEnabled = !settings.enabled;
@@ -203,6 +264,8 @@ function ensureOverlayMounted() {
     renderOverlay();
   });
 
+  lastRectSig = '';
+  lastArrowSig = '';
   overlayRoot.append(evalBarEl, svgEl, hudEl);
   document.documentElement.append(overlayRoot);
 }
@@ -210,21 +273,42 @@ function ensureOverlayMounted() {
 function positionOverlay() {
   if (!overlayRoot) return;
   if (!boardEl || !boardEl.isConnected) {
-    overlayRoot.style.display = 'none';
+    if (lastRectSig !== 'hidden') {
+      lastRectSig = 'hidden';
+      overlayRoot.style.display = 'none';
+    }
     return;
   }
 
   const rect = boardEl.getBoundingClientRect();
   if (rect.width < 120 || rect.height < 120) {
-    overlayRoot.style.display = 'none';
+    if (lastRectSig !== 'hidden') {
+      lastRectSig = 'hidden';
+      overlayRoot.style.display = 'none';
+    }
     return;
   }
 
+  const x = Math.round((rect.left + window.scrollX) * 2) / 2;
+  const y = Math.round((rect.top + window.scrollY) * 2) / 2;
+  const w = Math.round(rect.width * 2) / 2;
+  const h = Math.round(rect.height * 2) / 2;
+  const sig = `${x}|${y}|${w}|${h}`;
+  if (sig === lastRectSig) return;
+  lastRectSig = sig;
+
   overlayRoot.style.display = 'block';
-  overlayRoot.style.left = `${rect.left + window.scrollX}px`;
-  overlayRoot.style.top = `${rect.top + window.scrollY}px`;
-  overlayRoot.style.width = `${rect.width}px`;
-  overlayRoot.style.height = `${rect.height}px`;
+  overlayRoot.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  overlayRoot.style.width = `${w}px`;
+  overlayRoot.style.height = `${h}px`;
+}
+
+function schedulePositionOverlay() {
+  if (positionRaf !== null) return;
+  positionRaf = requestAnimationFrame(() => {
+    positionRaf = null;
+    positionOverlay();
+  });
 }
 
 function formatProgressLabel(status) {
@@ -255,35 +339,29 @@ function createSvgEl(tag, attrs = {}) {
 }
 
 function clearArrows() {
-  if (svgEl) svgEl.replaceChildren();
+  if (lastArrowSig === 'empty') return;
+  lastArrowSig = 'empty';
+  if (arrowsLayerEl) arrowsLayerEl.replaceChildren();
 }
 
 function renderArrows(analysis, flipped) {
-  clearArrows();
-  if (!analysis || analysis.gameOver || !analysis.topMoves?.length) return;
-
-  const defs = createSvgEl('defs');
-  const filter = createSvgEl('filter', {
-    id: 'pawnstar-arrow-shadow',
-    x: '-20%',
-    y: '-20%',
-    width: '140%',
-    height: '140%',
-  });
-  filter.append(
-    createSvgEl('feDropShadow', {
-      dx: '0',
-      dy: '3',
-      stdDeviation: '3.5',
-      'flood-color': '#091410',
-      'flood-opacity': '0.42',
-    })
-  );
-  defs.append(filter);
-  svgEl.append(defs);
+  if (!analysis || analysis.gameOver || !analysis.topMoves?.length) {
+    clearArrows();
+    return;
+  }
 
   const count = Math.max(1, Math.min(3, Number(settings.topMovesCount) || 1));
   const movesToDraw = analysis.topMoves.slice(0, count);
+
+  let sig = `${flipped ? 1 : 0}|${count}`;
+  for (let i = 0; i < movesToDraw.length; i++) {
+    const m = movesToDraw[i];
+    sig += `|${m.uci}:${Math.round((m.prob || 0) * 100)}`;
+  }
+  if (sig === lastArrowSig) return;
+  lastArrowSig = sig;
+
+  const frag = document.createDocumentFragment();
 
   // Subtle square highlights for the #1 best move
   const primary = movesToDraw[0];
@@ -291,7 +369,7 @@ function renderArrows(analysis, flipped) {
     const fromCenter = squareToCenter(primary.from, flipped);
     const toCenter = squareToCenter(primary.to, flipped);
     if (fromCenter) {
-      svgEl.append(
+      frag.append(
         createSvgEl('rect', {
           x: fromCenter.col * 100 + 3,
           y: fromCenter.row * 100 + 3,
@@ -305,7 +383,7 @@ function renderArrows(analysis, flipped) {
       );
     }
     if (toCenter) {
-      svgEl.append(
+      frag.append(
         createSvgEl('rect', {
           x: toCenter.col * 100 + 3,
           y: toCenter.row * 100 + 3,
@@ -404,8 +482,9 @@ function renderArrows(analysis, flipped) {
       group.append(txt);
     }
 
-    svgEl.append(group);
+    frag.append(group);
   }
+  arrowsLayerEl.replaceChildren(frag);
 }
 
 function shouldShowForTurn(analysis) {
@@ -431,13 +510,7 @@ function renderOverlay() {
   hudEl.hidden = !settings.showHud;
   evalBarEl.hidden = !settings.showEvalBar;
 
-  const dotEl = hudEl.querySelector('.pawnstar-dot');
-  const moveEl = hudEl.querySelector('.pawnstar-move');
-  const probEl = hudEl.querySelector('.pawnstar-prob');
-  const evalEl = hudEl.querySelector('.pawnstar-eval');
-  const progWrap = hudEl.querySelector('.pawnstar-progress');
-  const progFill = hudEl.querySelector('.pawnstar-progress-fill');
-  const progText = hudEl.querySelector('.pawnstar-progress-text');
+  const { dotEl, moveEl, probEl, evalEl, progWrap, progFill, progText, evalFillEl } = uiRefs;
 
   if (engineStatus.state === 'loading') {
     dotEl.dataset.state = 'loading';
@@ -482,10 +555,10 @@ function renderOverlay() {
     return;
   }
 
-  // Update slim win-probability bar
-  const whitePct = Math.round((lastAnalysis.whiteWinProb ?? 0.5) * 100);
-  const fillEl = evalBarEl.querySelector('.pawnstar-eval-fill');
-  fillEl.style.height = `${whitePct}%`;
+  // Update slim win-probability bar using GPU-composited scaleY
+  const whiteProb = Math.max(0, Math.min(1, lastAnalysis.whiteWinProb ?? 0.5));
+  const whitePct = Math.round(whiteProb * 100);
+  evalFillEl.style.transform = `scaleY(${whiteProb.toFixed(4)})`;
   evalBarEl.classList.toggle('is-flipped', lastFlipped);
   evalEl.textContent = `W ${whitePct}%`;
 
@@ -526,52 +599,50 @@ function queryBridge() {
 function resolveCurrentPosition() {
   if (!boardEl || !boardEl.isConnected) return null;
 
-  const domSnap = readDomBoardSnapshot(boardEl);
-  if (domSnap?.dragging) {
+  // Fast path: when the MAIN-world bridge provides a valid authoritative FEN,
+  // avoid scanning all 32 piece DOM nodes + highlights + coordinates.
+  if (bridgeState?.found && bridgeState.fen) {
+    if (isBoardDragging(boardEl)) return null;
+    const fen = bridgeState.fen;
+    const sp = fen.indexOf(' ');
+    const bridgePlacement = sp > 0 ? fen.slice(0, sp) : fen;
+    if (isValidPlacement(bridgePlacement)) {
+      const flipped =
+        typeof bridgeState.flipped === 'boolean'
+          ? bridgeState.flipped
+          : boardEl.classList.contains('flipped');
+      return {
+        fen,
+        flipped,
+        playingAs: bridgeState.playingAs || null,
+      };
+    }
+  }
+
+  // Fallback path: pure DOM snapshot parsing when bridge is unavailable.
+  const domSnap = readDomBoardSnapshot(boardEl, { includeHighlights: !prevDomTracked });
+  if (!domSnap || domSnap.dragging) {
     return null;
   }
 
-  let fen = null;
-  let flipped = domSnap ? domSnap.flipped : false;
-  let playingAs = null;
-
-  if (bridgeState?.found && bridgeState.fen) {
-    const bridgePlacement = bridgeState.fen.split(/\s+/)[0];
-    if (isValidPlacement(bridgePlacement) && (!domSnap || bridgePlacement === domSnap.placement)) {
-      fen = bridgeState.fen;
-    }
-    if (typeof bridgeState.flipped === 'boolean') {
-      flipped = bridgeState.flipped;
-    }
-    playingAs = bridgeState.playingAs || null;
-  }
-
-  if (!fen && domSnap && isValidPlacement(domSnap.placement)) {
-    const plyCount = readMoveListPlyCount(document);
-    const tracked = buildFenFromDomSnapshot(domSnap, prevDomTracked, plyCount);
-    prevDomTracked = tracked;
-    fen = tracked.fen;
-  } else if (fen && domSnap) {
-    // Keep DOM tracker synced with bridge FEN in case bridge becomes unavailable later.
-    const parts = fen.split(/\s+/);
-    prevDomTracked = {
-      fen,
-      placement: domSnap.placement,
-      grid: domSnap.grid,
-      turn: parts[1] || 'w',
-      castling: parts[2] || '-',
-      ep: parts[3] || '-',
-    };
-  }
-
-  if (!fen || !isValidPlacement(fen.split(/\s+/)[0])) return null;
-  return { fen, flipped, playingAs };
+  const plyCount = prevDomTracked ? null : readMoveListPlyCount(document);
+  const tracked = buildFenFromDomSnapshot(domSnap, prevDomTracked, plyCount);
+  prevDomTracked = tracked;
+  const fen = tracked.fen;
+  if (!fen || !isValidPlacement(domSnap.placement)) return null;
+  return {
+    fen,
+    flipped: domSnap.flipped,
+    playingAs: bridgeState?.playingAs || null,
+  };
 }
 
 async function syncPosition(forceAnalyze = false) {
-  const currentBoard = findBoard();
-  if (currentBoard !== boardEl) {
-    attachBoard(currentBoard);
+  if (!boardEl || !boardEl.isConnected) {
+    const currentBoard = findBoard();
+    if (currentBoard !== boardEl) {
+      attachBoard(currentBoard);
+    }
   }
 
   positionOverlay();
@@ -610,7 +681,7 @@ async function syncPosition(forceAnalyze = false) {
       lastPositionMissing = true;
       renderOverlay();
     }
-    scheduleSync(120, false);
+    scheduleSync(80, false);
     return;
   }
   lastPositionMissing = false;
@@ -623,9 +694,37 @@ async function syncPosition(forceAnalyze = false) {
     cancelAutoMove();
   }
 
+  // Skip wasting NN inference on opponent turns when user enabled onlyMyTurn and hid the eval bar.
+  if (settings.onlyMyTurn && !settings.showEvalBar) {
+    const turn = pos.fen.split(/\s+/)[1];
+    const mySide = lastPlayingAs || (lastFlipped ? 'b' : 'w');
+    if (turn && turn !== mySide) {
+      lastAnalyzedFen = pos.fen;
+      inFlightFen = null;
+      lastAnalysis = { fen: pos.fen, turn, gameOver: false, bestMove: null, topMoves: [], whiteWinProb: 0.5 };
+      renderOverlay();
+      return;
+    }
+  }
+
   if (!forceAnalyze && pos.fen === lastAnalyzedFen && lastAnalysis) {
     if (orientationChanged) renderOverlay();
     return;
+  }
+
+  // Check instant local content-script cache first (zero Chrome IPC round trips!).
+  const topK = Math.max(3, Number(settings.topMovesCount) || 1);
+  const localKey = `${normalizeFenCacheKey(pos.fen)}|${topK}`;
+  if (!forceAnalyze) {
+    const localHit = localCacheGet(localKey);
+    if (localHit) {
+      inFlightFen = null;
+      lastAnalyzedFen = pos.fen;
+      lastAnalysis = { ...localHit, fen: pos.fen };
+      maybeScheduleAutoMove(lastAnalysis, pos.fen);
+      renderOverlay();
+      return;
+    }
   }
 
   // Do not cancel or duplicate an identical in-flight request for the exact same FEN.
@@ -642,22 +741,26 @@ async function syncPosition(forceAnalyze = false) {
     const response = await chrome.runtime.sendMessage({
       type: 'analyze-fen',
       fen: pos.fen,
-      topK: Math.max(3, Number(settings.topMovesCount) || 1),
+      topK,
     });
 
     if (seq !== requestSeq) return;
     inFlightFen = null;
     if (response?.status) engineStatus = response.status;
+    if (response?.aborted) {
+      return;
+    }
     if (response?.ok && response.result) {
       lastAnalyzedFen = pos.fen;
       lastAnalysis = response.result;
+      localCacheSet(localKey, response.result);
       maybeScheduleAutoMove(lastAnalysis, pos.fen);
     } else if (response?.error) {
       cancelAutoMove();
       const isTransientFenError = /invalid fen/i.test(response.error);
       if (isTransientFenError && response?.status?.state === 'ready') {
         // Transient board snapshot issue: keep engine ready and re-sync once DOM settles.
-        scheduleSync(140, true);
+        scheduleSync(100, true);
       } else {
         engineStatus = { ...engineStatus, state: 'error', error: response.error };
       }
@@ -672,13 +775,32 @@ async function syncPosition(forceAnalyze = false) {
   renderOverlay();
 }
 
-function scheduleSync(delayMs = 60, forceAnalyze = false) {
+function scheduleSync(delayMs = 16, forceAnalyze = false) {
   if (syncTimer) clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
     syncTimer = null;
     queryBridge();
-    setTimeout(() => syncPosition(forceAnalyze), 20);
+    // If bridge does not respond synchronously via postMessage, fall back to DOM sync on next microtask/frame.
+    syncPosition(forceAnalyze);
   }, delayMs);
+}
+
+function isRelevantBoardMutation(mutations) {
+  for (let i = 0; i < mutations.length; i++) {
+    const m = mutations[i];
+    if (m.type === 'childList') {
+      if (m.addedNodes.length || m.removedNodes.length) return true;
+    } else if (m.type === 'attributes') {
+      const target = m.target;
+      if (target === boardEl) return true;
+      const cl = target?.classList;
+      if (!cl) continue;
+      if (cl.contains('piece') || cl.contains('board')) {
+        if (!cl.contains('dragging')) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function attachBoard(nextBoard) {
@@ -698,6 +820,8 @@ function attachBoard(nextBoard) {
   lastAutoMovedFen = null;
   inFlightFen = null;
   lastAnalysis = null;
+  lastRectSig = '';
+  lastArrowSig = '';
 
   if (!boardEl) {
     renderOverlay();
@@ -708,8 +832,9 @@ function attachBoard(nextBoard) {
   positionOverlay();
 
   const observeTarget = boardEl.shadowRoot || boardEl;
-  boardObserver = new MutationObserver(() => {
-    scheduleSync(55);
+  boardObserver = new MutationObserver((mutations) => {
+    if (!isRelevantBoardMutation(mutations)) return;
+    scheduleSync(16);
   });
   boardObserver.observe(observeTarget, {
     childList: true,
@@ -725,12 +850,12 @@ function attachBoard(nextBoard) {
   }
 
   resizeObserver = new ResizeObserver(() => {
-    positionOverlay();
+    schedulePositionOverlay();
   });
   resizeObserver.observe(boardEl);
 
   queryBridge();
-  scheduleSync(80, true);
+  scheduleSync(30, true);
 }
 
 // Listen to MAIN-world bridge messages
@@ -742,6 +867,10 @@ window.addEventListener('message', (event) => {
   const prevFlipped = bridgeState?.flipped;
   bridgeState = msg.payload;
   if (bridgeState?.fen !== prevFen || bridgeState?.flipped !== prevFlipped || !lastAnalysis) {
+    if (syncTimer) {
+      clearTimeout(syncTimer);
+      syncTimer = null;
+    }
     syncPosition(false);
   }
 });
@@ -750,16 +879,20 @@ window.addEventListener('message', (event) => {
 chrome.runtime.onMessage.addListener((message) => {
   if (message?.type === 'engine-status' && message.status) {
     const wasReady = engineStatus.state === 'ready';
+    const prevModel = engineStatus.modelUrl;
     engineStatus = message.status;
     if (engineStatus.state === 'error' || engineStatus.state === 'idle') {
       loadTriggered = false;
     }
+    if (engineStatus.state === 'idle' || (engineStatus.modelUrl && prevModel && engineStatus.modelUrl !== prevModel)) {
+      localAnalysisCache.clear();
+    }
     renderOverlay();
     if (!wasReady && engineStatus.state === 'ready') {
-      scheduleSync(30, true);
+      scheduleSync(16, true);
     }
   } else if (message?.type === 'refresh-overlay') {
-    scheduleSync(20, true);
+    scheduleSync(16, true);
   }
 });
 
@@ -796,8 +929,8 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-window.addEventListener('scroll', positionOverlay, { passive: true });
-window.addEventListener('resize', positionOverlay, { passive: true });
+window.addEventListener('scroll', schedulePositionOverlay, { passive: true });
+window.addEventListener('resize', schedulePositionOverlay, { passive: true });
 
 // Initial bootstrap
 async function init() {
@@ -815,17 +948,19 @@ async function init() {
 
   // Handle Chess.com SPA page transitions and self-heal if board/engine becomes ready later.
   setInterval(() => {
-    const current = findBoard();
-    if (current !== boardEl) {
-      attachBoard(current);
-    } else if (boardEl) {
-      positionOverlay();
-      if (settings.enabled && engineStatus.state === 'ready' && !lastAnalysis && !inFlightFen) {
-        queryBridge();
-        syncPosition(true);
+    if (!boardEl || !boardEl.isConnected) {
+      const current = findBoard();
+      if (current !== boardEl) {
+        attachBoard(current);
       }
+      return;
     }
-  }, 1000);
+    schedulePositionOverlay();
+    if (settings.enabled && engineStatus.state === 'ready' && !lastAnalysis && !inFlightFen) {
+      queryBridge();
+      syncPosition(true);
+    }
+  }, 1500);
 }
 
 init();

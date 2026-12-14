@@ -96,3 +96,84 @@ test('puctSearch avoids threefold repetition when winning', async () => {
   assert.notEqual(res.bestMove.uci, 'f6g8');
   assert.ok(res.rootWinProb > 0.7);
 });
+
+test('puctSearch supports virtual-loss leaf batching, evalCache reuse, and cooperative abort', async () => {
+  const game = new Chess();
+  const before = game.fen();
+  const preferredId = vocabIds.get('e2e4');
+  let singleCalls = 0;
+  let batchCalls = 0;
+  const makePred = () => {
+    const logits = new Float32Array(vocabulary.length);
+    logits[preferredId] = 6.0;
+    return { policy: logits, value: 0.4 };
+  };
+  const evalSingle = async () => {
+    singleCalls += 1;
+    return makePred();
+  };
+  const evalBatch = async (rows) => {
+    batchCalls += 1;
+    return rows.map(() => makePred());
+  };
+
+  // 1) leafBatch=1 with cache matches uncached search bit-for-bit and hits 100% cache on repeat
+  const cache1 = new Map();
+  let calls1 = 0;
+  const evalCounted = async () => {
+    calls1 += 1;
+    return makePred();
+  };
+  const first1 = await puctSearch(game, evalCounted, vocabulary, {
+    simulations: 32,
+    leafBatch: 1,
+    evalCache: cache1,
+    topK: 3,
+  });
+  const callsAfterFirst = calls1;
+  const second1 = await puctSearch(game, evalCounted, vocabulary, {
+    simulations: 32,
+    leafBatch: 1,
+    evalCache: cache1,
+    topK: 3,
+  });
+  assert.equal(calls1, callsAfterFirst);
+  assert.equal(second1.nodesEvaluated, 0);
+  assert.equal(second1.bestMove.uci, first1.bestMove.uci);
+  assert.equal(second1.rootWinProb, first1.rootWinProb);
+
+  // 2) Virtual-loss batched search with cache reuses cached leaves cleanly
+  const cache4 = new Map();
+  const batched = await puctSearch(game, evalSingle, vocabulary, {
+    simulations: 32,
+    leafBatch: 4,
+    evaluateBatch: evalBatch,
+    evalCache: cache4,
+    topK: 3,
+  });
+  assert.equal(game.fen(), before);
+  assert.equal(batched.bestMove.uci, 'e2e4');
+  assert.equal(batched.totalVisits, 32);
+  assert.ok(batchCalls >= 1 && batchCalls <= 9);
+  assert.ok(cache4.size > 0);
+
+  const cachedBatched = await puctSearch(game, evalSingle, vocabulary, {
+    simulations: 32,
+    leafBatch: 4,
+    evaluateBatch: evalBatch,
+    evalCache: cache4,
+    topK: 3,
+  });
+  assert.equal(cachedBatched.bestMove.uci, 'e2e4');
+  assert.ok(cachedBatched.cacheHits >= 20);
+  assert.ok(cachedBatched.nodesEvaluated < batched.nodesEvaluated);
+
+  // 3) Cooperative abort returns aborted: true and preserves board
+  let ticks = 0;
+  const aborted = await puctSearch(game, evalSingle, vocabulary, {
+    simulations: 32,
+    shouldAbort: () => ++ticks > 2,
+  });
+  assert.equal(aborted.aborted, true);
+  assert.equal(game.fen(), before);
+});

@@ -1,9 +1,12 @@
 import chess
 import numpy as np
+import torch
 from training.legal import mask_from_tokens
+from training.model import Config, PolicyValue
 from training.play import encode_board
 from training.train_large import (
     compute_policy_keep_mask,
+    eval_val_with_ema,
     fast_packed_legal_mask,
     unpack_legal_masks,
 )
@@ -37,4 +40,21 @@ def test_fast_packed_legal_mask_matches_reference_mask_from_tokens():
     for i, f in enumerate(fens):
         expected = mask_from_tokens(toks[i])
         assert np.array_equal(got[i], expected), f
+
+
+def test_eval_val_with_ema_restores_raw_weights_and_reports_ema_metrics():
+    cfg = Config(width=32, layers=1, heads=2)
+    model = PolicyValue(cfg)
+    ema_state = {k: torch.zeros_like(v) for k, v in model.state_dict().items()}
+    orig_weight = model.policy.weight.detach().clone()
+
+    tok = encode_board(chess.Board())[None, :]
+    msk = unpack_legal_masks(fast_packed_legal_mask(tok[0])[None, :])
+    lbl = np.array([int(np.flatnonzero(msk[0])[0])], dtype=np.int16)
+    val = np.array([0.5], dtype=np.float32)
+    vld = np.array([1.0], dtype=np.float32)
+
+    out = eval_val_with_ema(model, ema_state, (tok, lbl, val, vld, msk), device="cpu", batch_size=4)
+    assert "val_policy" in out and "ema_val_policy" in out and "ema_val_top1" in out
+    assert torch.equal(model.policy.weight.detach(), orig_weight)
 

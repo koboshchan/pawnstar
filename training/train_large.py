@@ -189,7 +189,7 @@ def shard_batch_iterator(
     start_epoch: int = 0,
     min_policy_cp: float = -600.0,
     mask_workers: int = 6,
-    prefetch: int = 24,
+    prefetch: int = 32,
 ):
     """Streams shuffled micro-batches with async parallel CPU legal-mask generation."""
     raw = _raw_batch_iterator(data_dir, micro_batch, seed, start_epoch=start_epoch, min_policy_cp=min_policy_cp)
@@ -275,6 +275,30 @@ def eval_val(model: PolicyValue, val_data, device: str, batch_size: int = 128) -
     )
 
 
+@torch.inference_mode()
+def eval_val_with_ema(
+    model: PolicyValue,
+    ema_state: dict[str, torch.Tensor] | None,
+    val_data,
+    device: str,
+    batch_size: int = 128,
+) -> dict:
+    if val_data is None:
+        return {}
+    res = eval_val(model, val_data, device, batch_size=batch_size)
+    if ema_state:
+        saved = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        try:
+            model.load_state_dict(ema_state, strict=True)
+            ema_res = eval_val(model, val_data, device, batch_size=batch_size)
+            res["ema_val_policy"] = ema_res["val_policy"]
+            res["ema_val_value"] = ema_res["val_value"]
+            res["ema_val_top1"] = ema_res["val_top1"]
+        finally:
+            model.load_state_dict(saved, strict=True)
+    return res
+
+
 def update_cpu_ema(ema_state: dict[str, torch.Tensor], model: PolicyValue, decay: float):
     with torch.no_grad():
         for k, v in model.state_dict().items():
@@ -294,6 +318,7 @@ def save_ckpt(
     consumed: int,
     epoch: int,
     schedule_start: int,
+    eff_bs: int,
     metrics: dict,
     include_optimizer: bool = True,
 ):
@@ -305,6 +330,7 @@ def save_ckpt(
         consumed=consumed,
         epoch=epoch,
         schedule_start=schedule_start,
+        eff_bs=eff_bs,
         masked_policy=True,
         stage="large-distill-supervised-masked",
         metrics=metrics,
@@ -373,25 +399,28 @@ def main():
     consumed = 0
     start_epoch = 0
     schedule_start = 0
+    eff_bs = args.micro_batch * args.accum
     ema_state: dict[str, torch.Tensor] = {}
 
     if latest_path.is_file():
         ck = torch.load(latest_path, map_location="cpu", weights_only=True)
         was_masked = bool(ck.get("masked_policy", False))
-        # Load EMA weights cleanly when transitioning from legacy unmasked -> legal-masked!
-        if was_masked:
+        prev_eff_bs = int(ck.get("eff_bs", 256))
+        # Load EMA weights + reset optimizer/schedule when transitioning unmasked->masked or changing eff_bs!
+        if was_masked and prev_eff_bs == eff_bs:
             model.load_state_dict(ck["model"])
             if "optimizer" in ck:
                 optimizer.load_state_dict(ck["optimizer"])
             ema_state = {k: v.float().clone() for k, v in ck.get("ema", ck["model"]).items()}
             schedule_start = int(ck.get("schedule_start", 0))
-            note = "restored masked optimizer + schedule"
+            note = f"restored masked optimizer + schedule (eff_bs={eff_bs})"
         else:
             src_w = ck.get("ema", ck["model"])
             model.load_state_dict(src_w)
             ema_state = {k: v.float().clone() for k, v in src_w.items()}
             schedule_start = int(ck.get("step", 0))
-            note = f"upgraded unmasked -> LEGAL-MASKED (reset optimizer & schedule at step {schedule_start:,})"
+            reason = "unmasked->LEGAL-MASKED" if not was_masked else f"eff_bs {prev_eff_bs}->{eff_bs}"
+            note = f"upgraded {reason} (loaded EMA weights, reset optimizer & schedule at step {schedule_start:,})"
         step = int(ck.get("step", 0))
         consumed = int(ck.get("consumed", 0))
         start_epoch = int(ck.get("epoch", 0))
@@ -411,7 +440,6 @@ def main():
     del t_raw, t_ck
 
     val_data = load_val_set(Path(args.data), max_positions=8192, mask_workers=args.mask_workers)
-    eff_bs = args.micro_batch * args.accum
     print(
         f"=== Pawnstar {args.config} LEGAL-MASKED ({n_params:,} params) | teacher={Path(args.teacher).name} | "
         f"eff_bs={eff_bs} ({args.micro_batch}x{args.accum}) | mask_workers={args.mask_workers} | "
@@ -420,7 +448,7 @@ def main():
     )
 
     # Print baseline legal-masked val right at startup!
-    init_val = eval_val(model, val_data, device)
+    init_val = eval_val_with_ema(model, ema_state, val_data, device)
     print(f"  [INIT MASKED VAL step {step:7d}] {init_val}", flush=True)
 
     data_iter = shard_batch_iterator(
@@ -542,20 +570,21 @@ def main():
 
         val_report = None
         if step % args.eval_every == 0 or (args.max_steps > 0 and steps_run == args.max_steps):
-            val_report = eval_val(model, val_data, device)
+            val_report = eval_val_with_ema(model, ema_state, val_data, device)
             metrics["val_eval"] = val_report
             print(f"  [MASKED VAL step {step:7d}] {val_report}", flush=True)
 
         if step % args.save_every == 0 or (args.max_steps > 0 and steps_run == args.max_steps):
-            update_cpu_ema(ema_state, model, args.ema_decay)
+            if step % args.ema_every != 0:
+                update_cpu_ema(ema_state, model, args.ema_decay)
             save_ckpt(
                 latest_path, model, ema_state, optimizer, step, consumed, cur_epoch,
-                schedule_start, metrics, include_optimizer=True,
+                schedule_start, eff_bs, metrics, include_optimizer=True,
             )
             mile_path = ckpt_dir / f"large-step-{step:07d}.pt"
             save_ckpt(
                 mile_path, model, ema_state, optimizer, step, consumed, cur_epoch,
-                schedule_start, metrics, include_optimizer=False,
+                schedule_start, eff_bs, metrics, include_optimizer=False,
             )
             print(f"  [SAVED] {mile_path.name} + latest.pt", flush=True)
 

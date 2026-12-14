@@ -15,10 +15,18 @@ _UNSET = object()
 
 
 def terminal_value(board):
-    outcome = board.outcome(claim_draw=True)
-    if outcome is None:
-        return None
-    return .5 if outcome.winner is None else float(outcome.winner == board.turn)
+    if not any(board.legal_moves):
+        return 0.0 if board.is_check() else 0.5
+    if not (board.pawns | board.rooks | board.queens) and board.is_insufficient_material():
+        return 0.5
+    hm = board.halfmove_clock
+    if hm >= 99:
+        if hm >= 100 or board.can_claim_fifty_moves():
+            return 0.5
+    if hm >= 7 and len(board.move_stack) >= 7:
+        if board.is_repetition(3) or board.can_claim_threefold_repetition():
+            return 0.5
+    return None
 
 
 @dataclass

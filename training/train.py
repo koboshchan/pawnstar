@@ -16,19 +16,30 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from training.data import Shards
-from training.model import CONFIGS, Config, PolicyValue
+from training.model import CONFIGS, Config, PolicyValue, build_adamw
 
 def objective(outputs, batch, weight):
     logits, value = outputs
     _, labels, targets, valid = batch[:4]
-    if len(batch) == 5:
-        masks = batch[4]
+    masks = None
+    pol_weights = None
+    for extra in batch[4:]:
+        if extra.dtype == torch.bool:
+            masks = extra
+        else:
+            pol_weights = extra
+    if masks is not None:
         if masks.shape != logits.shape or masks.dtype != torch.bool:
             raise ValueError("Invalid legal mask shape or dtype")
         if not masks.gather(1, labels[:, None]).all():
             raise ValueError("Policy target missing from legal mask")
         logits = logits.float().masked_fill(~masks, float("-inf"))
-    policy = F.cross_entropy(logits.float(), labels)
+    if pol_weights is not None:
+        per_ce = F.cross_entropy(logits.float(), labels, reduction="none")
+        pw = pol_weights.float()
+        policy = (per_ce * pw).sum() / pw.sum().clamp_min(1.0)
+    else:
+        policy = F.cross_entropy(logits.float(), labels)
     value_loss = (F.binary_cross_entropy_with_logits(value.float(), targets,
                     reduction="none") * valid).sum() / valid.sum().clamp_min(1)
     return policy + weight * value_loss, policy, value_loss
@@ -38,9 +49,17 @@ def loader(args, split, repeat=False):
                   pin_memory=args.device.startswith("cuda"))
     if args.workers:
         kwargs["prefetch_factor"] = 2
+    is_train = split == 0
+    min_cp = None
+    mate_w = 1.0
+    if is_train:
+        if getattr(args, "filter_lost_policy", True):
+            min_cp = getattr(args, "min_policy_cp", -600.0)
+        mate_w = getattr(args, "mate_policy_weight", 1.5)
     return DataLoader(Shards(args.data, split, args.batch_size, args.seed, repeat,
-                      getattr(args, "skip_batches", 0) if split == 0 else 0,
-                      getattr(args, "masked_policy", False) if split == 0 else False),
+                      getattr(args, "skip_batches", 0) if is_train else 0,
+                      getattr(args, "masked_policy", False) if is_train else False,
+                      min_policy_cp=min_cp, mate_policy_weight=mate_w),
                       generator=torch.Generator().manual_seed(args.seed), **kwargs)
 
 def autocast(args):
@@ -110,8 +129,15 @@ def main():
     p.add_argument("--warmup", type=int, default=1000)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight-decay", type=float, default=.1)
+    p.add_argument("--decouple-wd", action=argparse.BooleanOptionalAction, default=True,
+                   help="Exclude LayerNorm, biases, and embeddings from AdamW weight decay")
     p.add_argument("--value-weight", type=float, default=.5)
     p.add_argument("--masked-policy", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--filter-lost-policy", action=argparse.BooleanOptionalAction, default=True,
+                   help="Filter policy loss on getting-mated or dead-lost (< min-policy-cp) states")
+    p.add_argument("--min-policy-cp", type=float, default=-600.0)
+    p.add_argument("--mate-policy-weight", type=float, default=1.5,
+                   help="Policy loss upweighting for forced-mate conversion positions (>=1.0)")
     p.add_argument("--ema-decay", type=float, default=.9999)
     p.add_argument("--fork-from", help="New run retaining model and optimizer, with a fresh schedule and absolute unseen-data skip")
     p.add_argument("--grad-clip", type=float, default=1.0)
@@ -138,10 +164,15 @@ def main():
         p.error("hf CLI is required for uploads")
     if not 0 <= args.ema_decay < 1:
         p.error("--ema-decay must be in [0, 1)")
+    if args.mate_policy_weight < 1.0:
+        p.error("--mate-policy-weight must be >= 1.0")
     if args.skip_batches < 0 or sum(bool(x) for x in (args.resume, args.init_from, args.fork_from)) > 1:
         p.error("Invalid skip count or conflicting initialization modes")
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     torch.set_float32_matmul_precision("high")
     out = Path(args.output)
     out.mkdir(parents=True, exist_ok=True)
@@ -149,9 +180,18 @@ def main():
         p.error("Output already has checkpoints; use --resume or a new output directory")
     ckpt = torch.load(args.resume, map_location="cpu", weights_only=True) if args.resume else None
     if ckpt:
+        legacy_defaults = {
+            "masked_policy": False,
+            "ema_decay": .9999,
+            "decouple_wd": False,
+            "filter_lost_policy": False,
+            "min_policy_cp": -600.0,
+            "mate_policy_weight": 1.0,
+        }
         for key in ("batch_size", "accum", "workers", "seed", "steps", "warmup", "lr",
-                    "weight_decay", "value_weight", "grad_clip", "hf_run", "masked_policy", "ema_decay"):
-            expected = ckpt["args"].get(key, False if key == "masked_policy" else .9999)
+                    "weight_decay", "value_weight", "grad_clip", "hf_run", "masked_policy",
+                    "ema_decay", "decouple_wd", "filter_lost_policy", "min_policy_cp", "mate_policy_weight"):
+            expected = ckpt["args"].get(key, legacy_defaults.get(key))
             if expected != getattr(args, key):
                 p.error(f"Resume requires unchanged --{key.replace('_', '-')}")
     initial = torch.load(args.init_from, map_location="cpu", weights_only=True) if args.init_from else None
@@ -181,7 +221,11 @@ def main():
     raw = PolicyValue(Config(**source["config"]) if source else CONFIGS[args.config]).to(args.device)
     if initial or fork:
         raw.load_state_dict((initial or fork)["model"])
-    optimizer = torch.optim.AdamW(raw.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    ref_opt = (ckpt or fork)["optimizer"] if (ckpt or fork) else None
+    optimizer = build_adamw(
+        raw, lr=args.lr, weight_decay=args.weight_decay,
+        decouple_wd=args.decouple_wd, ref_opt_state=ref_opt,
+    )
     if fork:
         optimizer.load_state_dict(fork["optimizer"])
     start, consumed = 0, 0
@@ -217,6 +261,8 @@ def main():
         path = save_checkpoint(raw, optimizer, args, 0, 0, history, ema)
         print(f"checkpoint {path}", flush=True)
     begin = time.monotonic()
+    ema_params = list(ema.parameters())
+    raw_params = list(raw.parameters())
     for step in range(start+1, args.steps+1):
         if step <= args.warmup:
             factor = step / max(1, args.warmup)
@@ -226,7 +272,7 @@ def main():
         for group in optimizer.param_groups:
             group["lr"] = args.lr*factor
         optimizer.zero_grad(set_to_none=True)
-        metrics = np.zeros(4)
+        metrics_t = torch.zeros(4, dtype=torch.float32, device=args.device)
         for _ in range(args.accum):
             try:
                 batch = next(stream)
@@ -238,17 +284,24 @@ def main():
                 outputs = model(batch[0])
                 loss, policy, value = objective(outputs, batch, args.value_weight)
             (loss/args.accum).backward()
-            metrics += [float(loss.detach()), float(policy.detach()), float(value.detach()),
-                        float((outputs[0].argmax(-1) == batch[1]).float().mean())]
-        norm = torch.nn.utils.clip_grad_norm_(raw.parameters(), args.grad_clip, error_if_nonfinite=True)
+            with torch.no_grad():
+                metrics_t[0] += loss.detach()
+                metrics_t[1] += policy.detach()
+                metrics_t[2] += value.detach()
+                metrics_t[3] += (outputs[0].detach().argmax(-1) == batch[1]).float().mean()
+        norm = torch.nn.utils.clip_grad_norm_(raw_params, args.grad_clip, error_if_nonfinite=True)
         optimizer.step()
         with torch.no_grad():
-            for averaged, current in zip(ema.parameters(), raw.parameters()):
-                averaged.lerp_(current, 1-args.ema_decay)
+            if args.device.startswith("cuda"):
+                torch._foreach_lerp_(ema_params, raw_params, 1-args.ema_decay)
+            else:
+                for averaged, current in zip(ema_params, raw_params):
+                    averaged.lerp_(current, 1-args.ema_decay)
         if step % args.log_every == 0 or step == 1:
-            record = dict(step=step, loss=metrics[0]/args.accum,
-                          policy=metrics[1]/args.accum, value=metrics[2]/args.accum,
-                          top1=metrics[3]/args.accum, lr=args.lr*factor,
+            metrics = metrics_t.cpu().numpy()
+            record = dict(step=step, loss=float(metrics[0])/args.accum,
+                          policy=float(metrics[1])/args.accum, value=float(metrics[2])/args.accum,
+                          top1=float(metrics[3])/args.accum, lr=args.lr*factor,
                           grad_norm=float(norm), elapsed=time.monotonic()-begin)
             print(json.dumps(record), flush=True)
             if tracker:

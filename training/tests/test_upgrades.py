@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 import torch
 from preprocess.core import encode
-from training.data import Shards
-from training.legal import legal_masks, mask_from_tokens
-from training.model import Config, PolicyValue
+from training.data import Shards, policy_weights
+from training.legal import legal_masks, mask_from_tokens, packed_mask_from_tokens
+from training.model import Config, PolicyValue, build_adamw
 from training.tests.test_training import make_shards
 from training.train import objective, save_checkpoint
 
@@ -100,3 +100,55 @@ def test_fork_and_ema_resume(tmp_path):
     failed = subprocess.run(cmd+["--fork-from",str(path),"--skip-batches","1",
                                   "--output",str(tmp_path/"bad")],capture_output=True,env=env,text=True)
     assert failed.returncode and "worker-aligned" in failed.stderr
+
+
+def test_policy_weights_and_decoupled_adamw():
+    cp = np.array([0.0, 350.0, np.nan, np.nan, -800.0, np.nan], dtype=np.float32)
+    mate = np.array([0, 0, 2, 6, 0, -3], dtype=np.int16)
+    pw = policy_weights(cp, mate, min_policy_cp=-600.0, mate_policy_weight=1.6)
+    assert pw[0] == pytest.approx(1.0)
+    assert pw[1] == pytest.approx(1.15)  # +350 cp tactical conversion boost
+    assert pw[2] == pytest.approx(1.6)   # mate in 2
+    assert pw[3] == pytest.approx(1.3)   # mate in 6
+    assert pw[4] == pytest.approx(0.0)   # dead lost (-800 cp) filtered
+    assert pw[5] == pytest.approx(0.0)   # getting mated (-3) filtered
+
+    # Verify packed_mask_from_tokens unpacks identically to mask_from_tokens
+    tok = encode(chess.STARTING_FEN, "e2e4")[0][:69]
+    unpacked = np.unpackbits(packed_mask_from_tokens(tok, validate=True)[None], axis=1, bitorder="little")[0].astype(np.bool_)
+    assert np.array_equal(unpacked, mask_from_tokens(tok))
+
+    # Verify decoupled AdamW puts LayerNorm, bias, token.weight, position in no_decay (wd=0)
+    m = PolicyValue(Config(32, 1, 2))
+    opt = build_adamw(m, lr=1e-4, weight_decay=0.1, decouple_wd=True)
+    assert len(opt.param_groups) == 2
+    assert opt.param_groups[0]["weight_decay"] == pytest.approx(0.1)
+    assert opt.param_groups[1]["weight_decay"] == pytest.approx(0.0)
+    no_decay_ids = {id(p) for p in opt.param_groups[1]["params"]}
+    assert id(m.token.weight) in no_decay_ids
+    assert id(m.position) in no_decay_ids
+    assert id(m.norm.weight) in no_decay_ids
+    assert id(m.policy.bias) in no_decay_ids
+    assert id(m.policy.weight) not in no_decay_ids
+
+    # Legacy 1-group optimizer state auto-detects single group for resume compatibility
+    legacy_opt = torch.optim.AdamW(m.parameters(), lr=1e-4, weight_decay=0.1)
+    compat_opt = build_adamw(m, lr=1e-4, weight_decay=0.1, decouple_wd=True, ref_opt_state=legacy_opt.state_dict())
+    assert len(compat_opt.param_groups) == 1
+    compat_opt.load_state_dict(legacy_opt.state_dict())
+
+    # Objective with 6-tuple zeroes policy gradient on dead-lost row while keeping value gradient
+    logits = torch.tensor([[2.0, 1.0, 5.0], [1.0, 3.0, 4.0]], requires_grad=True)
+    val_pred = torch.tensor([0.0, 0.0], requires_grad=True)
+    batch6 = (
+        torch.zeros(2, 69, dtype=torch.long),
+        torch.tensor([0, 1]),
+        torch.tensor([0.8, 0.0]),
+        torch.tensor([1.0, 1.0]),
+        torch.tensor([[True, True, False], [True, True, False]]),
+        torch.tensor([1.5, 0.0]),
+    )
+    loss, _, _ = objective((logits, val_pred), batch6, 0.5)
+    loss.backward()
+    assert torch.count_nonzero(logits.grad[1]) == 0
+    assert val_pred.grad[1] != 0.0

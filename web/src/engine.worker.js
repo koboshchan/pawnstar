@@ -11,6 +11,7 @@ ort.env.wasm.wasmPaths=new URL('../ort/1.31.1/', self.location.href).href;
 let session, backend, url;
 const evalCache=new Map();
 const MAX_EVAL_CACHE=mobile ? 256 : 1024;
+const BIGINT_LUT=Array.from({length:32},(_,i)=>BigInt(i));
 let tokenBuf=new BigInt64Array(69 * 8);
 function packTokenRows(rows) {
   const bs=rows.length;
@@ -19,7 +20,10 @@ function packTokenRows(rows) {
   const view=tokenBuf.subarray(0, needed);
   for (let b=0; b<bs; b++) {
     const row=rows[b], base=b * 69;
-    for (let j=0; j<69; j++) view[base + j]=BigInt(row[j]);
+    for (let j=0; j<69; j++) {
+      const v=row[j];
+      view[base + j]=v < 32 ? BIGINT_LUT[v] : BigInt(v);
+    }
   }
   return view;
 }
@@ -43,7 +47,7 @@ async function runSessionBatch(rows) {
     const results=new Array(bs);
     for (let b=0; b<bs; b++) {
       results[b]={
-        policy: Float32Array.from(polData.subarray(b * stride, (b + 1) * stride)),
+        policy: polData.slice(b * stride, (b + 1) * stride),
         value: Number(valData[b]),
       };
     }
@@ -118,11 +122,12 @@ self.onmessage=async ({data})=>{
     } else if (data.type==='search') {
       const started=performance.now();
       const game=buildGame(data.fen,data.moves);
-      const leafBatch=data.leafBatch || (mobile ? 2 : DEFAULT_LEAF_BATCH);
+      const leafBatch=data.leafBatch || (mobile ? 2 : (backend==='WebGPU + WASM' ? 8 : 6));
       const searchResult=await puctSearch(game,runTokens,vocabulary,{
         simulations:data.simulations || DEFAULT_SIMULATIONS,
         rootFen:data.fen,
-        topK:data.topK || 3,
+        topK:data.topK || 1,
+        earlyStop:(data.topK || 1) <= 1,
         evaluateBatch:runSessionBatch,
         leafBatch,
         evalCache,

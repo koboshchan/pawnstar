@@ -9,6 +9,14 @@ const UNSET = Symbol('unset');
 const vocabCache = new WeakMap();
 const vocabTableCache = new WeakMap();
 
+const LUT_MAX = 512;
+const SQRT_LUT = new Float64Array(LUT_MAX);
+const INV_1PV_LUT = new Float64Array(LUT_MAX);
+for (let i = 0; i < LUT_MAX; i++) {
+  SQRT_LUT[i] = Math.sqrt(i > 1 ? i : 1);
+  INV_1PV_LUT[i] = 1.0 / (1 + i);
+}
+
 const FILES = 'abcdefgh';
 const PROMO_CODE = { n: 1, b: 2, r: 3, q: 4 };
 
@@ -73,6 +81,7 @@ export function sigmoid(x) {
 function hasFastChessInternals(game) {
   return (
     game != null &&
+    game._board != null &&
     typeof game._moves === 'function' &&
     typeof game._makeMove === 'function' &&
     typeof game._undoMove === 'function' &&
@@ -82,13 +91,52 @@ function hasFastChessInternals(game) {
 }
 
 /**
+ * Zero-allocation early-exit insufficient-material detector matching chess.js bit-for-bit.
+ * Exits on the very first pawn, rook, queen, or winning minor combination instead of scanning all 64 squares.
+ */
+function fastIsInsufficientMaterial(board) {
+  let knights = 0;
+  let bishops = 0;
+  let bishopColorMask = 0; // bit 1 = light, bit 2 = dark
+  for (let r = 0; r < 8; r++) {
+    const base = r << 4;
+    for (let f = 0; f < 8; f++) {
+      const p = board[base | f];
+      if (!p) continue;
+      const t = p.type;
+      if (t === 'k') continue;
+      if (t === 'p' || t === 'r' || t === 'q') return false;
+      if (t === 'n') {
+        knights += 1;
+        if (knights + bishops > 1) return false;
+      } else if (t === 'b') {
+        if (knights > 0) return false;
+        bishops += 1;
+        bishopColorMask |= ((r + f) & 1) ? 2 : 1;
+        if (bishopColorMask === 3) return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
  * Exact terminal value in side-to-move win probability (draw = 0.5, checkmated = 0.0).
  * Returns null if the position is non-terminal.
  */
 export function terminalValue(game, precomputedMoves = null) {
+  const fast = hasFastChessInternals(game);
   if (precomputedMoves !== null) {
     if (precomputedMoves.length === 0) {
       return game.isCheck() ? 0.0 : 0.5;
+    }
+    if (fast) {
+      if (game._halfMoves >= 100) return 0.5;
+      if (game._halfMoves >= 4 && game._positionCount && (game._positionCount.get(game._hash) || 0) >= 3) {
+        return 0.5;
+      }
+      if (fastIsInsufficientMaterial(game._board)) return 0.5;
+      return null;
     }
     if (
       game.isDrawByFiftyMoves() ||
@@ -99,18 +147,16 @@ export function terminalValue(game, precomputedMoves = null) {
     }
     return null;
   }
-  if (hasFastChessInternals(game)) {
+  if (fast) {
     const moves = game._moves();
     if (moves.length === 0) {
       return game.isCheck() ? 0.0 : 0.5;
     }
-    if (
-      game.isDrawByFiftyMoves() ||
-      game.isThreefoldRepetition() ||
-      game.isInsufficientMaterial()
-    ) {
+    if (game._halfMoves >= 100) return 0.5;
+    if (game._halfMoves >= 4 && game._positionCount && (game._positionCount.get(game._hash) || 0) >= 3) {
       return 0.5;
     }
+    if (fastIsInsufficientMaterial(game._board)) return 0.5;
     return null;
   }
   if (game.isCheckmate()) return 0.0;
@@ -132,13 +178,14 @@ function makeNode(prior = 1.0, move = null, logit = 0.0, rawMove = null) {
 }
 
 function selectChild(node, cPuct, fpuReduction) {
-  const parentQ = node.visits > 0 ? node.total / node.visits : 0.5;
+  const vis = node.visits;
+  const parentQ = vis > 0 ? node.total / vis : 0.5;
   const fpu = fpuReduction != null ? Math.max(0.0, parentQ - fpuReduction) : 0.5;
-  const cScale = cPuct * Math.sqrt(Math.max(1, node.visits));
+  const cScale = cPuct * (vis < LUT_MAX ? SQRT_LUT[vis] : Math.sqrt(vis));
   let best = null;
   let bestScore = -Infinity;
   const children = node.children;
-  for (let i = 0; i < children.length; i++) {
+  for (let i = 0, len = children.length; i < len; i++) {
     const child = children[i];
     const v = child.visits;
     let score;
@@ -147,7 +194,9 @@ function selectChild(node, cPuct, fpuReduction) {
       // Exact terminal nodes have zero uncertainty once visited once; do not waste
       // exploration bonus re-evaluating solved draws while winning.
       const solved = child.term !== UNSET && child.term !== null;
-      score = solved ? q : q + (cScale * child.prior) / (1 + v);
+      score = solved
+        ? q
+        : q + cScale * child.prior * (v < LUT_MAX ? INV_1PV_LUT[v] : 1.0 / (1 + v));
     } else {
       score = fpu + cScale * child.prior;
     }
@@ -259,21 +308,34 @@ function expandNode(node, game, logits, vocabMap) {
   node.children = children;
 }
 
-function resolveVerboseMove(game, child, verboseByUci) {
+function resolveFastMove(game, child, rootRawMoves, verboseByUci) {
   if (child.move) return child.move;
   const raw = child.rawMove;
-  const uci = `${ALGEBRAIC_0X88[raw.from]}${ALGEBRAIC_0X88[raw.to]}${raw.promotion || ''}`;
-  return verboseByUci.get(uci) || {
-    from: ALGEBRAIC_0X88[raw.from],
-    to: ALGEBRAIC_0X88[raw.to],
+  const from = ALGEBRAIC_0X88[raw.from];
+  const to = ALGEBRAIC_0X88[raw.to];
+  if (typeof game._moveToSan === 'function' && rootRawMoves) {
+    const san = game._moveToSan(raw, rootRawMoves);
+    return {
+      from,
+      to,
+      promotion: raw.promotion,
+      piece: raw.piece,
+      color: raw.color,
+      san,
+    };
+  }
+  const uci = `${from}${to}${raw.promotion || ''}`;
+  return (verboseByUci && verboseByUci.get(uci)) || {
+    from,
+    to,
     promotion: raw.promotion,
     piece: raw.piece,
     san: uci,
   };
 }
 
-function formatMove(child, sumVisits, fallbackQ, game, verboseByUci) {
-  const move = verboseByUci ? resolveVerboseMove(game, child, verboseByUci) : child.move;
+function formatMove(child, sumVisits, fallbackQ, game, rootRawMoves, verboseByUci) {
+  const move = child.move || resolveFastMove(game, child, rootRawMoves, verboseByUci);
   const q = child.visits > 0 ? 1.0 - child.total / child.visits : fallbackQ;
   const prob = sumVisits > 0 ? child.visits / sumVisits : child.prior;
   return {
@@ -298,7 +360,19 @@ function findImmediateMateFast(game, rawMoves) {
     const mated = game.isCheck() && game._moves().length === 0;
     game._undoMove();
     if (mated) {
-      const targetUci = `${ALGEBRAIC_0X88[m.from]}${ALGEBRAIC_0X88[m.to]}${m.promotion || ''}`;
+      const from = ALGEBRAIC_0X88[m.from];
+      const to = ALGEBRAIC_0X88[m.to];
+      if (typeof game._moveToSan === 'function') {
+        return {
+          from,
+          to,
+          promotion: m.promotion,
+          piece: m.piece,
+          color: m.color,
+          san: game._moveToSan(m, rawMoves),
+        };
+      }
+      const targetUci = `${from}${to}${m.promotion || ''}`;
       const verbose = game.moves({ verbose: true });
       return (
         verbose.find((vm) => `${vm.from}${vm.to}${vm.promotion || ''}` === targetUci) ||
@@ -355,6 +429,42 @@ function cachePut(evalCache, key, pred, maxEntries) {
  * @param {string[]} vocabulary
  * @param {object} [options]
  */
+function computeEarlyStopPlan(children, remaining, maxBatch) {
+  // Exact mathematical clinch test: if best non-draw child already has strictly more visits
+  // than (secondHighestVisits + remaining), no move can ever catch it.
+  let bestNonDraw = null;
+  let bestVisits = -1;
+  let secondVisits = -1;
+  for (let i = 0, len = children.length; i < len; i++) {
+    const c = children[i];
+    const v = c.visits;
+    if (c.term !== 0.5 && v > bestVisits) {
+      if (bestVisits > secondVisits) secondVisits = bestVisits;
+      bestVisits = v;
+      bestNonDraw = c;
+    } else if (v > secondVisits) {
+      secondVisits = v;
+    }
+  }
+  if (!bestNonDraw || bestVisits <= 0) {
+    return { clinched: false, nextBatch: Math.min(maxBatch, remaining) };
+  }
+  const gap = secondVisits + remaining - bestVisits;
+  if (gap < 0) {
+    return { clinched: true, nextBatch: 0 };
+  }
+  let nextBatch = Math.min(maxBatch, remaining);
+  // Only shrink the final batch when #1 is dominating (>= 3x #2) and needs <= 2 visits to clinch,
+  // avoiding splitting a contested race into multiple small dispatches.
+  if (maxBatch > 2) {
+    const minToClinch = (gap >> 1) + 1;
+    if (minToClinch <= 2 && minToClinch < nextBatch && bestVisits >= Math.max(6, secondVisits * 3)) {
+      nextBatch = minToClinch;
+    }
+  }
+  return { clinched: false, nextBatch };
+}
+
 export async function puctSearch(game, evaluate, vocabulary, options = {}) {
   const simulations = options.simulations ?? DEFAULT_SIMULATIONS;
   const cPuct = options.cPuct ?? DEFAULT_CPUCT;
@@ -365,6 +475,7 @@ export async function puctSearch(game, evaluate, vocabulary, options = {}) {
   const evalCache = options.evalCache || null;
   const maxCacheEntries = options.maxCacheEntries ?? 2048;
   const shouldAbort = options.shouldAbort || null;
+  const earlyStop = Boolean(options.earlyStop);
   const rootFen = options.rootFen || game.fen({ forceEnpassantSquare: true });
 
   if (simulations < 1 || cPuct <= 0) {
@@ -455,7 +566,7 @@ export async function puctSearch(game, evaluate, vocabulary, options = {}) {
   }
 
   function buildVerboseMap() {
-    if (!fast) return null;
+    if (!fast || typeof game._moveToSan === 'function') return null;
     const map = new Map();
     const verbose = game.moves({ verbose: true });
     for (let i = 0; i < verbose.length; i++) {
@@ -470,7 +581,7 @@ export async function puctSearch(game, evaluate, vocabulary, options = {}) {
     const only = root.children[0];
     only.visits = simulations;
     only.total = simulations * (1.0 - rawRootWinProb);
-    const entry = formatMove(only, simulations, rawRootWinProb, game, buildVerboseMap());
+    const entry = formatMove(only, simulations, rawRootWinProb, game, rootRawMoves, buildVerboseMap());
     return {
       bestMove: entry,
       topMoves: [entry],
@@ -506,6 +617,10 @@ export async function puctSearch(game, evaluate, vocabulary, options = {}) {
     const leafTokens = new Uint8Array(69);
     for (let sim = 0; sim < simulations; sim++) {
       if (shouldAbort && shouldAbort()) return { aborted: true };
+      if (earlyStop && sim > 0) {
+        const plan = computeEarlyStopPlan(root.children, simulations - sim, 1);
+        if (plan.clinched) break;
+      }
       let node = root;
       const path = [root];
       let pushed = 0;
@@ -556,7 +671,13 @@ export async function puctSearch(game, evaluate, vocabulary, options = {}) {
     let simsDone = 0;
     while (simsDone < simulations) {
       if (shouldAbort && shouldAbort()) return { aborted: true };
-      const stepBatch = Math.min(leafBatch, simulations - simsDone);
+      const remaining = simulations - simsDone;
+      let stepBatch = Math.min(leafBatch, remaining);
+      if (earlyStop && simsDone > 0) {
+        const plan = computeEarlyStopPlan(root.children, remaining, leafBatch);
+        if (plan.clinched) break;
+        stepBatch = plan.nextBatch;
+      }
       simsDone += stepBatch;
 
       const pendingUncached = []; // { tokens, key, rawMoves, black, node, path, fen }
@@ -700,12 +821,18 @@ export async function puctSearch(game, evaluate, vocabulary, options = {}) {
 
   const rootWinProb = root.visits > 0 ? root.total / root.visits : rawRootWinProb;
   const fallbackQ = Math.max(0.0, rootWinProb - (fpuReduction ?? 0));
+  const avoidDraw = rootWinProb >= 0.60;
   let sumVisits = 0;
   for (let i = 0; i < root.children.length; i++) {
     sumVisits += root.children[i].visits;
   }
 
   const ranked = root.children.slice().sort((a, b) => {
+    if (avoidDraw) {
+      const penA = a.term === 0.5 ? 1 : 0;
+      const penB = b.term === 0.5 ? 1 : 0;
+      if (penA !== penB) return penA - penB;
+    }
     if (b.visits !== a.visits) return b.visits - a.visits;
     const qa = a.visits > 0 ? 1.0 - a.total / a.visits : fallbackQ;
     const qb = b.visits > 0 ? 1.0 - b.total / b.visits : fallbackQ;
@@ -715,7 +842,9 @@ export async function puctSearch(game, evaluate, vocabulary, options = {}) {
 
   const k = Math.max(1, Math.min(ranked.length, topK));
   const verboseByUci = buildVerboseMap();
-  const topMoves = ranked.slice(0, k).map((c) => formatMove(c, sumVisits, fallbackQ, game, verboseByUci));
+  const topMoves = ranked
+    .slice(0, k)
+    .map((c) => formatMove(c, sumVisits, fallbackQ, game, rootRawMoves, verboseByUci));
 
   return {
     bestMove: topMoves[0] || null,

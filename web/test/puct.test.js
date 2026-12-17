@@ -177,3 +177,71 @@ test('puctSearch supports virtual-loss leaf batching, evalCache reuse, and coope
   assert.equal(aborted.aborted, true);
   assert.equal(game.fen(), before);
 });
+
+test('puctSearch earlyStop clinches exact inevitable winner with fewer evaluations', async () => {
+  const game = new Chess();
+  const preferredId = vocabIds.get('e2e4');
+  const makePred = () => {
+    const logits = new Float32Array(vocabulary.length);
+    logits[preferredId] = 6.0;
+    return { policy: logits, value: 0.4 };
+  };
+  let fullEvals = 0;
+  let earlyEvals = 0;
+  const fullRes = await puctSearch(
+    game,
+    async () => {
+      fullEvals += 1;
+      return makePred();
+    },
+    vocabulary,
+    {
+      simulations: 32,
+      leafBatch: 6,
+      evaluateBatch: async (rows) => {
+        fullEvals += rows.length;
+        return rows.map(() => makePred());
+      },
+      earlyStop: false,
+    }
+  );
+  const earlyRes = await puctSearch(
+    game,
+    async () => {
+      earlyEvals += 1;
+      return makePred();
+    },
+    vocabulary,
+    {
+      simulations: 32,
+      leafBatch: 6,
+      evaluateBatch: async (rows) => {
+        earlyEvals += rows.length;
+        return rows.map(() => makePred());
+      },
+      earlyStop: true,
+    }
+  );
+  assert.equal(earlyRes.bestMove.uci, fullRes.bestMove.uci);
+  assert.equal(earlyRes.bestMove.san, 'e4');
+  assert.ok(earlyEvals < fullEvals, `expected earlyEvals (${earlyEvals}) < fullEvals (${fullEvals})`);
+});
+
+test('terminalValue insufficient-material fast path matches chess.js across edge cases', () => {
+  const cases = [
+    ['8/8/8/4k3/8/8/8/4K3 w - - 0 1', 0.5],          // K vs K
+    ['8/8/8/4k3/8/8/2B5/4K3 w - - 0 1', 0.5],        // KB vs K
+    ['8/8/8/4k3/8/8/2N5/4K3 w - - 0 1', 0.5],        // KN vs K
+    ['8/8/8/4k3/2b5/8/2B5/4K3 w - - 0 1', 0.5],      // KB vs KB same color (c4 + c2, both light)
+    ['8/8/8/4k3/3b4/8/2B5/4K3 w - - 0 1', null],     // KB vs KB opposite color (d4 dark + c2 light)
+    ['8/8/8/4k3/8/2N5/2B5/4K3 w - - 0 1', null],     // KBN vs K (non-draw)
+    ['8/8/8/4k3/8/8/2P5/4K3 w - - 0 1', null],       // KP vs K (non-draw)
+  ];
+  for (const [fen, expected] of cases) {
+    const g = new Chess(fen);
+    const refExpected = g.isGameOver() ? (g.isCheckmate() ? 0.0 : 0.5) : null;
+    assert.equal(refExpected, expected, fen);
+    assert.equal(terminalValue(g), expected, fen);
+    assert.equal(terminalValue(g, g._moves()), expected, `${fen} (precomputed)`);
+  }
+});

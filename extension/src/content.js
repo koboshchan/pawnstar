@@ -81,7 +81,59 @@ let pendingAutoMoveDelay = null;
 let lastAutoMovedFen = null;
 let requestSeq = 0;
 
+let offscreenPort = null;
+let nextPortReqId = 0;
+const pendingPortReqs = new Map();
+
 const localAnalysisCache = new Map();
+
+function ensureOffscreenPort() {
+  if (offscreenPort) return offscreenPort;
+  if (typeof chrome?.runtime?.connect !== 'function') return null;
+  try {
+    const port = chrome.runtime.connect({ name: 'pawnstar-offscreen' });
+    port.onMessage.addListener((msg) => {
+      const entry = pendingPortReqs.get(msg?.id);
+      if (!entry) return;
+      pendingPortReqs.delete(msg.id);
+      entry.resolve(msg);
+    });
+    port.onDisconnect.addListener(() => {
+      offscreenPort = null;
+      for (const entry of pendingPortReqs.values()) {
+        entry.reject(new Error('Offscreen port disconnected'));
+      }
+      pendingPortReqs.clear();
+    });
+    offscreenPort = port;
+    return port;
+  } catch {
+    offscreenPort = null;
+    return null;
+  }
+}
+
+async function requestAnalysis(fen, topK) {
+  if (engineStatus.state === 'ready') {
+    const port = ensureOffscreenPort();
+    if (port) {
+      try {
+        return await new Promise((resolve, reject) => {
+          const id = ++nextPortReqId;
+          pendingPortReqs.set(id, { resolve, reject });
+          port.postMessage({ id, action: 'analyze', fen, topK });
+        });
+      } catch {
+        // Offscreen document may have been recycled; fall back to background SW -> offscreen recreation.
+      }
+    }
+  }
+  return chrome.runtime.sendMessage({
+    type: 'analyze-fen',
+    fen,
+    topK,
+  });
+}
 
 function localCacheGet(key) {
   const hit = localAnalysisCache.get(key);
@@ -713,10 +765,12 @@ async function syncPosition(forceAnalyze = false) {
   }
 
   // Check instant local content-script cache first (zero Chrome IPC round trips!).
-  const topK = Math.max(3, Number(settings.topMovesCount) || 1);
-  const localKey = `${normalizeFenCacheKey(pos.fen)}|${topK}`;
+  const topK = Math.max(1, Math.min(3, Number(settings.topMovesCount) || 1));
+  const modeKey = topK > 1 ? 3 : 1;
+  const normFen = normalizeFenCacheKey(pos.fen);
+  const localKey = `${normFen}|${modeKey}`;
   if (!forceAnalyze) {
-    const localHit = localCacheGet(localKey);
+    const localHit = localCacheGet(localKey) || (modeKey === 1 ? localCacheGet(`${normFen}|3`) : undefined);
     if (localHit) {
       inFlightFen = null;
       lastAnalyzedFen = pos.fen;
@@ -738,11 +792,7 @@ async function syncPosition(forceAnalyze = false) {
   if (!lastAnalysis) renderOverlay();
 
   try {
-    const response = await chrome.runtime.sendMessage({
-      type: 'analyze-fen',
-      fen: pos.fen,
-      topK,
-    });
+    const response = await requestAnalysis(pos.fen, topK);
 
     if (seq !== requestSeq) return;
     inFlightFen = null;

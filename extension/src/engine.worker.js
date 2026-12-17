@@ -1,12 +1,13 @@
 import * as ort from 'onnxruntime-web/webgpu';
 import { Chess } from 'chess.js';
 import vocabulary from '../../web/src/moves.json';
+import { encodeGameInto, canonicalUci } from '../../web/src/encoding.js';
 import {
   puctSearch,
+  tokensToCacheKey,
   DEFAULT_SIMULATIONS,
   DEFAULT_CPUCT,
   DEFAULT_FPU_REDUCTION,
-  DEFAULT_LEAF_BATCH,
 } from '../../web/src/puct.js';
 import {
   discoverLatestModelUrl,
@@ -26,6 +27,8 @@ ort.env.wasm.simd = true;
 ort.env.logLevel = 'error';
 
 const MAX_EVAL_CACHE = 2048;
+const BIGINT_LUT = Array.from({ length: 32 }, (_, i) => BigInt(i));
+const vocabMap = new Map(vocabulary.map((m, i) => [m, i]));
 
 let session = null;
 let backend = null;
@@ -201,7 +204,8 @@ function packTokenRows(rows) {
     const row = rows[b];
     const base = b * 69;
     for (let j = 0; j < 69; j++) {
-      view[base + j] = BigInt(row[j]);
+      const v = row[j];
+      view[base + j] = v < 32 ? BIGINT_LUT[v] : BigInt(v);
     }
   }
   return view;
@@ -233,7 +237,7 @@ async function runTokensBatch(rows) {
     const results = new Array(bs);
     for (let b = 0; b < bs; b++) {
       results[b] = {
-        policy: Float32Array.from(polData.subarray(b * stride, (b + 1) * stride)),
+        policy: polData.slice(b * stride, (b + 1) * stride),
         value: Number(valData[b]),
       };
     }
@@ -252,7 +256,80 @@ async function runTokens(tokens) {
   return (await runTokensBatch([tokens]))[0];
 }
 
-async function analyzePosition(rawFen, topK = 3, simulations = DEFAULT_SIMULATIONS, seq = 0) {
+function storeEvalCache(key, pred) {
+  evalCache.set(key, pred);
+  if (evalCache.size > MAX_EVAL_CACHE) {
+    const oldest = evalCache.keys().next().value;
+    evalCache.delete(oldest);
+  }
+}
+
+/**
+ * Idle speculative pre-warming: while the human/opponent is thinking after we emit the
+ * current best move, pre-evaluate the predicted next board state + top opponent replies
+ * into `evalCache`. Aborts immediately if a new board position arrives.
+ */
+async function prewarmNextPly(fen, bestMove, seq) {
+  if (!session || !bestMove || seq !== latestAnalyzeSeq) return;
+  try {
+    const nextGame = new Chess(fen);
+    nextGame.move({
+      from: bestMove.from,
+      to: bestMove.to,
+      promotion: bestMove.promotion || undefined,
+    });
+    if (nextGame.isGameOver() || seq !== latestAnalyzeSeq) return;
+
+    const rootToks = encodeGameInto(nextGame, new Uint8Array(69), 0);
+    const rootKey = tokensToCacheKey(rootToks);
+    let rootPred = evalCache.get(rootKey);
+    if (!rootPred) {
+      rootPred = await runTokens(rootToks);
+      if (seq !== latestAnalyzeSeq) return;
+      storeEvalCache(rootKey, rootPred);
+    }
+
+    // Score legal opponent replies using rootPred.policy and prewarm top 3 uncached replies in 1 batch
+    const oppMoves = nextGame.moves({ verbose: true });
+    if (oppMoves.length === 0 || seq !== latestAnalyzeSeq) return;
+    const oppBlack = nextGame.turn() === 'b';
+    const scored = [];
+    for (let i = 0; i < oppMoves.length; i++) {
+      const id = vocabMap.get(canonicalUci(oppMoves[i], oppBlack));
+      if (id !== undefined) {
+        scored.push({ move: oppMoves[i], logit: rootPred.policy[id] });
+      }
+    }
+    scored.sort((a, b) => b.logit - a.logit);
+
+    const pendingRows = [];
+    const pendingKeys = [];
+    const limit = Math.min(3, scored.length);
+    for (let i = 0; i < limit; i++) {
+      nextGame.move(scored[i].move);
+      if (!nextGame.isGameOver()) {
+        const toks = encodeGameInto(nextGame, new Uint8Array(69), 0);
+        const key = tokensToCacheKey(toks);
+        if (!evalCache.has(key) && !pendingKeys.includes(key)) {
+          pendingRows.push(toks);
+          pendingKeys.push(key);
+        }
+      }
+      nextGame.undo();
+    }
+
+    if (pendingRows.length > 0 && seq === latestAnalyzeSeq) {
+      const preds = await runTokensBatch(pendingRows);
+      for (let i = 0; i < pendingKeys.length; i++) {
+        storeEvalCache(pendingKeys[i], preds[i]);
+      }
+    }
+  } catch {
+    // Speculative prewarm errors are non-fatal and silently ignored.
+  }
+}
+
+async function analyzePosition(rawFen, topK = 1, simulations = DEFAULT_SIMULATIONS, seq = 0) {
   if (!session) throw new Error('Engine not loaded');
   if (seq && seq !== latestAnalyzeSeq) {
     return { aborted: true };
@@ -282,14 +359,17 @@ async function analyzePosition(rawFen, topK = 3, simulations = DEFAULT_SIMULATIO
     };
   }
 
+  const requestedTopK = Math.max(1, Math.min(5, Number(topK) || 1));
+  const leafBatch = backend === 'WebGPU + WASM' ? 8 : 6;
   const searchResult = await puctSearch(game, runTokens, vocabulary, {
     simulations,
     cPuct: DEFAULT_CPUCT,
     fpuReduction: DEFAULT_FPU_REDUCTION,
     rootFen: literalFen,
-    topK: Math.max(1, Math.min(5, topK)),
+    topK: Math.max(3, requestedTopK),
+    earlyStop: requestedTopK <= 1,
     evaluateBatch: runTokensBatch,
-    leafBatch: DEFAULT_LEAF_BATCH,
+    leafBatch,
     evalCache,
     maxCacheEntries: MAX_EVAL_CACHE,
     shouldAbort: seq ? () => seq !== latestAnalyzeSeq : null,
@@ -335,6 +415,10 @@ self.onmessage = ({ data }) => {
           self.postMessage({ id, aborted: true });
         } else {
           self.postMessage({ id, result });
+          // Pre-warm opponent reply states into evalCache while idle (zero impact on current move latency).
+          if (seq === latestAnalyzeSeq && !result.gameOver && result.bestMove && data.prewarm !== false) {
+            await prewarmNextPly(result.fen, result.bestMove, seq);
+          }
         }
       })
       .catch((err) => {

@@ -148,17 +148,23 @@ async function ensureLoaded(force = false) {
   return loadPromise;
 }
 
-async function analyze(fen, topK = 3) {
+async function analyze(fen, topK = 1) {
   await ensureLoaded(false);
 
   const normKey = normalizeFenCacheKey(fen);
-  const cacheKey = `${normKey}|${topK}`;
+  const modeKey = Number(topK) > 1 ? 3 : 1;
+  const cacheKey = `${normKey}|${modeKey}`;
   if (fenCache.has(cacheKey)) {
     const cached = fenCache.get(cacheKey);
     // Refresh LRU order
     fenCache.delete(cacheKey);
     fenCache.set(cacheKey, cached);
     return { result: { ...cached, fen, fromCache: true } };
+  }
+  // A full 3-arrow search also satisfies any 1-arrow request immediately.
+  if (modeKey === 1 && fenCache.has(`${normKey}|3`)) {
+    const cached3 = fenCache.get(`${normKey}|3`);
+    return { result: { ...cached3, fen, fromCache: true } };
   }
 
   if (inFlightAnalyses.has(cacheKey)) {
@@ -185,6 +191,35 @@ async function analyze(fen, topK = 3) {
   inFlightAnalyses.set(cacheKey, promise);
   return promise;
 }
+
+// Direct low-latency persistent port from content scripts (bypasses MV3 background SW wakeup hops)
+chrome.runtime.onConnect?.addListener((port) => {
+  if (port?.name !== 'pawnstar-offscreen') return;
+  port.onMessage.addListener(async (msg) => {
+    const reqId = msg?.id;
+    try {
+      if (msg?.action === 'analyze') {
+        const out = await analyze(msg.fen, msg.topK);
+        if (out?.aborted) {
+          port.postMessage({ id: reqId, ok: false, aborted: true, status: engineStatus });
+        } else {
+          port.postMessage({ id: reqId, ok: true, result: out.result, status: engineStatus });
+        }
+      } else if (msg?.action === 'status') {
+        port.postMessage({ id: reqId, ok: true, status: engineStatus });
+      }
+    } catch (err) {
+      try {
+        port.postMessage({
+          id: reqId,
+          ok: false,
+          error: err?.message || String(err),
+          status: engineStatus,
+        });
+      } catch {}
+    }
+  });
+});
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.target !== 'offscreen') return false;

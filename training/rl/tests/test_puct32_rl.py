@@ -1,6 +1,7 @@
 import chess
 import numpy as np
 import pytest
+import torch
 
 from training.model import Config, PolicyValue
 from training.play import encode_board, legal_ids
@@ -163,27 +164,29 @@ def test_canonical_key_and_cached_network_search_parity():
     assert np.array_equal(encode_board(chess.Board(fens[0])), encode_board(chess.Board(fens[1])))
     assert canonical_board_key(chess.Board(fens[0])) != canonical_board_key(chess.Board(fens[2]))
 
-    m = PolicyValue(Config(width=16, layers=1, heads=2)).eval()
-    net_cached = Network(m, device="cpu", use_cuda_graph=False, cache_size=512)
-    net_uncached = Network(m, device="cpu", use_cuda_graph=False, cache_size=0)
+    for seed in (1, 2, 3, 4, 5):
+        torch.manual_seed(seed)
+        m = PolicyValue(Config(width=16, layers=1, heads=2)).eval()
+        net_cached = Network(m, device="cpu", use_cuda_graph=False, cache_size=512)
+        net_uncached = Network(m, device="cpu", use_cuda_graph=False, cache_size=0)
 
-    boards_a = [chess.Board(f) for f in fens[:3]]
-    boards_b = [chess.Board(f) for f in fens[:3]]
-    res_cached = search(boards_a, net_cached, simulations=16, noise=0.0, return_q=True, leaf_batch=2)
-    res_uncached = search(boards_b, net_uncached, simulations=16, noise=0.0, return_q=True, leaf_batch=2)
-    for (leg_a, pi_a, q_a), (leg_b, pi_b, q_b) in zip(res_cached, res_uncached):
-        assert [mv for mv, _ in leg_a] == [mv for mv, _ in leg_b]
-        assert np.allclose(pi_a, pi_b)
-        assert q_a == pytest.approx(q_b)
+        boards_a = [chess.Board(f) for f in fens[:3]]
+        boards_b = [chess.Board(f) for f in fens[:3]]
+        res_cached = search(boards_a, net_cached, simulations=16, noise=0.0, return_q=True, leaf_batch=2)
+        res_uncached = search(boards_b, net_uncached, simulations=16, noise=0.0, return_q=True, leaf_batch=2)
+        for (leg_a, pi_a, q_a), (leg_b, pi_b, q_b) in zip(res_cached, res_uncached):
+            assert [mv for mv, _ in leg_a] == [mv for mv, _ in leg_b]
+            assert np.allclose(pi_a, pi_b)
+            assert q_a == pytest.approx(q_b)
 
-    # Repeating the search hits cache on 100% of positions
-    misses_before = net_cached.cache_misses
-    res_repeat = search([chess.Board(f) for f in fens[:3]], net_cached, simulations=16, noise=0.0, return_q=True, leaf_batch=2)
-    assert net_cached.cache_misses == misses_before
-    assert net_cached.cache_hits > 0
-    for (_, pi_a, q_a), (_, pi_r, q_r) in zip(res_cached, res_repeat):
-        assert np.allclose(pi_a, pi_r)
-        assert q_a == pytest.approx(q_r)
+        # Repeating the search hits cache on 100% of positions with identical trajectory
+        misses_before = net_cached.cache_misses
+        res_repeat = search([chess.Board(f) for f in fens[:3]], net_cached, simulations=16, noise=0.0, return_q=True, leaf_batch=2)
+        assert net_cached.cache_misses == misses_before
+        assert net_cached.cache_hits > 0
+        for (_, pi_a, q_a), (_, pi_r, q_r) in zip(res_cached, res_repeat):
+            assert np.allclose(pi_a, pi_r)
+            assert q_a == pytest.approx(q_r)
 
 
 def test_best_move_index_breaks_ties_by_q_and_avoids_winning_draws():

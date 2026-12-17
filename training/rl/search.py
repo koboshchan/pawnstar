@@ -183,7 +183,7 @@ class Network:
         self._cache = OrderedDict()
         self.cache_hits = 0
         self.cache_misses = 0
-        self._tok_buf = np.ones((max(64, batch_size), 69), dtype=np.int64)
+        self._tok_buf = np.ones((max(64, batch_size), 69), dtype=np.uint8)
         self._cg = None
         if use_cuda_graph and self.device.type == "cuda" and torch.cuda.is_available():
             try:
@@ -248,7 +248,7 @@ class Network:
         miss_key_to_slot = {}
         miss_board_indices = []
         if self._tok_buf.shape[0] < n:
-            self._tok_buf = np.ones((n, 69), dtype=np.int64)
+            self._tok_buf = np.ones((n, 69), dtype=np.uint8)
 
         for i, (board, legal) in enumerate(zip(boards, legals)):
             key = canonical_board_key(board)
@@ -413,7 +413,7 @@ def search(
     if is_fast_net:
         max_slots = max(1, len(boards) * leaf_batch)
         if infer._tok_buf.shape[0] < max_slots:
-            infer._tok_buf = np.ones((max_slots, 69), dtype=np.int64)
+            infer._tok_buf = np.ones((max_slots, 69), dtype=np.uint8)
         sims_done = 0
         while sims_done < simulations:
             step_batch = min(leaf_batch, simulations - sims_done)
@@ -421,9 +421,9 @@ def search(
             use_vloss = step_batch > 1
             miss_keys = []
             miss_key_to_slot = {}
-            pending_nodes = []  # (slot, leaf_legal, node, path)
-            eval_node_map = {}  # id(node) -> slot
-            dup_paths = []      # (node_id, slot, path)
+            batch_leaves = []   # (is_hit, payload, leaf_legal, node, path) in exact discovery order
+            eval_node_map = set()
+            dup_paths = []      # (node_id, path)
             vloss_paths = []
 
             for board, root in zip(boards, roots):
@@ -449,13 +449,13 @@ def search(
                             if use_vloss and nid in eval_node_map:
                                 _apply_vloss(path)
                                 vloss_paths.append(path)
-                                dup_paths.append((eval_node_map[nid], path))
+                                dup_paths.append((nid, path))
                             else:
                                 if leaf_legal is None:
                                     leaf_legal = legal_ids(board)
                                 key = canonical_board_key(board)
                                 cached = infer._cache_get(key)
-                                if cached is not None:
+                                if not use_vloss and cached is not None:
                                     row, val = cached
                                     prior = _priors_from_logits(row, leaf_legal)
                                     backup(path, expand(node, (leaf_legal, prior, val)))
@@ -463,38 +463,49 @@ def search(
                                     if use_vloss:
                                         _apply_vloss(path)
                                         vloss_paths.append(path)
-                                    slot = miss_key_to_slot.get(key)
-                                    if slot is None:
-                                        slot = len(miss_keys)
-                                        miss_key_to_slot[key] = slot
-                                        miss_keys.append(key)
-                                        encode_board_into(board, infer._tok_buf[slot])
-                                    if use_vloss:
-                                        eval_node_map[nid] = slot
-                                    pending_nodes.append((slot, leaf_legal, node, path))
+                                        eval_node_map.add(nid)
+                                    if cached is not None:
+                                        batch_leaves.append((True, cached, leaf_legal, node, path))
+                                    else:
+                                        slot = miss_key_to_slot.get(key)
+                                        if slot is None:
+                                            slot = len(miss_keys)
+                                            miss_key_to_slot[key] = slot
+                                            miss_keys.append(key)
+                                            encode_board_into(board, infer._tok_buf[slot])
+                                        batch_leaves.append((False, slot, leaf_legal, node, path))
                     finally:
                         for _k in range(pushed):
                             board.pop()
 
-            if pending_nodes:
-                try:
-                    logits_cpu, values_cpu = infer.eval_tokens_raw(infer._tok_buf[:len(miss_keys)])
-                except Exception:
-                    for p in vloss_paths:
-                        _revert_vloss(p)
-                    raise
+            if batch_leaves:
+                logits_cpu, values_cpu = None, None
+                if miss_keys:
+                    try:
+                        logits_cpu, values_cpu = infer.eval_tokens_raw(infer._tok_buf[:len(miss_keys)])
+                    except Exception:
+                        for p in vloss_paths:
+                            _revert_vloss(p)
+                        raise
                 for p in vloss_paths:
                     _revert_vloss(p)
-                for slot, key in enumerate(miss_keys):
-                    infer._cache_put(key, logits_cpu[slot], float(values_cpu[slot]))
-                for slot, leaf_legal, node, path in pending_nodes:
-                    prior = _priors_from_logits(logits_cpu[slot], leaf_legal)
-                    val = float(values_cpu[slot])
+                if miss_keys:
+                    for slot, key in enumerate(miss_keys):
+                        infer._cache_put(key, logits_cpu[slot], float(values_cpu[slot]))
+                val_by_nid = {}
+                for is_hit, payload, leaf_legal, node, path in batch_leaves:
+                    if is_hit:
+                        row, val = payload
+                    else:
+                        row = logits_cpu[payload]
+                        val = float(values_cpu[payload])
                     if not node.children:
+                        prior = _priors_from_logits(row, leaf_legal)
                         expand(node, (leaf_legal, prior, val))
+                    val_by_nid[id(node)] = val
                     backup(path, val)
-                for slot, path in dup_paths:
-                    backup(path, float(values_cpu[slot]))
+                for nid, path in dup_paths:
+                    backup(path, val_by_nid[nid])
     elif leaf_batch == 1:
         for _ in range(simulations):
             pending = []

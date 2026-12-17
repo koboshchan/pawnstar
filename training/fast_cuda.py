@@ -38,8 +38,8 @@ class _FastBlock(nn.Module):
         z = F.layer_norm(x, (self.dim,), self.norm1_w, self.norm1_b, self.eps)
         qkv = F.linear(z, self.qkv_w, self.qkv_b)
         bsz, seq, _ = qkv.shape
-        q, k, v = qkv.view(bsz, seq, 3, self.heads, self.head_dim).unbind(dim=2)
-        y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+        q, k, v = qkv.view(bsz, seq, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4).unbind(0)
+        y = F.scaled_dot_product_attention(q, k, v)
         x = x + F.linear(y.transpose(1, 2).reshape(bsz, seq, self.dim), self.out_w, self.out_b)
         z = F.layer_norm(x, (self.dim,), self.norm2_w, self.norm2_b, self.eps)
         return x + F.linear(F.gelu(F.linear(z, self.fc1_w, self.fc1_b)), self.fc2_w, self.fc2_b)
@@ -89,8 +89,9 @@ class _CapturedGraph:
     def __init__(self, fast_model: FastPolicyValue, batch_size: int, device: torch.device):
         self.bs = batch_size
         self.device = device
-        self.static_x = torch.ones((batch_size, 69), dtype=torch.long, device=device)
-        self.host_x = torch.ones((batch_size, 69), dtype=torch.long, pin_memory=True)
+        # Transfer 69-token rows as uint8 (8x smaller H2D DMA than int64); cast to int64 inside captured GPU graph.
+        self.static_x = torch.ones((batch_size, 69), dtype=torch.uint8, device=device)
+        self.host_x = torch.ones((batch_size, 69), dtype=torch.uint8, pin_memory=True)
         self.host_out = torch.empty((batch_size, 1969), dtype=torch.float32, pin_memory=True)
         self._host_x_np = self.host_x.numpy()
         self._host_out_np = self.host_out.numpy()
@@ -100,13 +101,13 @@ class _CapturedGraph:
         stream.wait_stream(torch.cuda.current_stream(device=device))
         with torch.cuda.stream(stream), torch.inference_mode():
             for _ in range(3):
-                self.static_out = fast_model.forward_packed(self.static_x)
+                self.static_out = fast_model.forward_packed(self.static_x.long())
         torch.cuda.current_stream(device=device).wait_stream(stream)
         torch.cuda.synchronize(device=device)
 
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph), torch.inference_mode():
-            self.static_out = fast_model.forward_packed(self.static_x)
+            self.static_out = fast_model.forward_packed(self.static_x.long())
         torch.cuda.synchronize(device=device)
 
     def run(self, tokens_np: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -162,7 +163,7 @@ class CudaGraphEngine:
 
     def evaluate_tokens(self, tokens_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Evaluate int64/uint8 token array of shape (N, 69) -> (policy_logits [N,1968], value_logits [N])."""
-        arr = np.asarray(tokens_np, dtype=np.int64)
+        arr = tokens_np if (isinstance(tokens_np, np.ndarray) and tokens_np.dtype == np.uint8) else np.asarray(tokens_np, dtype=np.uint8)
         if arr.ndim == 1:
             arr = arr[None, :]
         total = len(arr)

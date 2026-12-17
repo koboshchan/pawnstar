@@ -64,6 +64,34 @@ def legal_ids(board):
     return [(m, lut[(m.from_square, m.to_square, m.promotion)]) for m in board.legal_moves]
 
 
+def _non_mate_adjustment(board, winning: bool, losing: bool) -> float:
+    is_draw_now = (
+        board.is_stalemate()
+        or board.is_repetition(3)
+        or board.can_claim_threefold_repetition()
+        or board.is_fifty_moves()
+        or board.can_claim_fifty_moves()
+        or board.is_insufficient_material()
+    )
+    is_rep2 = (not is_draw_now) and board.is_repetition(2)
+    if winning:
+        if is_draw_now:
+            return -25.0
+        if is_rep2:
+            return -6.0
+    elif losing:
+        if is_draw_now:
+            return 8.0
+        if is_rep2:
+            return 1.5
+    else:
+        if is_draw_now:
+            return -2.0
+        if is_rep2:
+            return -0.75
+    return 0.0
+
+
 class Player:
     def __init__(self, checkpoint, device="cpu"):
         self.device = torch.device(device)
@@ -77,55 +105,61 @@ class Player:
         legal = legal_ids(board)
         if not legal:
             return None
+        if len(legal) == 1:
+            return legal[0][0]
         tokens = torch.from_numpy(encode_board(board).astype(np.int64))[None].to(self.device)
-        logits, value = self.model(tokens)
+        use_amp = self.device.type == "cuda"
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=use_amp):
+            logits, value = self.model(tokens)
         row = logits[0].float().cpu().numpy()
         v = max(-20.0, min(20.0, float(value[0].item())))
         win_prob = 1.0 / (1.0 + math.exp(-v))
         us = board.turn
-        mat = sum(
-            _PIECE_VALUES[p.piece_type] if p.color == us else -_PIECE_VALUES[p.piece_type]
-            for p in board.piece_map().values()
+        occ_us = board.occupied_co[us]
+        occ_them = board.occupied_co[not us]
+        mat = (
+            ((board.pawns & occ_us).bit_count() - (board.pawns & occ_them).bit_count())
+            + 3 * ((board.knights & occ_us).bit_count() - (board.knights & occ_them).bit_count())
+            + 3 * ((board.bishops & occ_us).bit_count() - (board.bishops & occ_them).bit_count())
+            + 5 * ((board.rooks & occ_us).bit_count() - (board.rooks & occ_them).bit_count())
+            + 9 * ((board.queens & occ_us).bit_count() - (board.queens & occ_them).bit_count())
         )
         winning = (win_prob >= 0.55) or (mat >= 2 and win_prob >= 0.45)
         losing = (win_prob <= 0.30) and (mat <= -2)
-        best_move, best_score = None, -1e18
-        for move, mid in legal:
-            score = float(row[mid])
+
+        best_move, best_score, best_idx = None, -1e18, 10**9
+        unevaluated = []
+        for idx, (move, mid) in enumerate(legal):
+            raw = float(row[mid])
+            if board.gives_check(move):
+                board.push(move)
+                try:
+                    if not any(board.legal_moves):
+                        score = raw + 1000.0
+                    else:
+                        score = raw + _non_mate_adjustment(board, winning, losing)
+                finally:
+                    board.pop()
+                if score > best_score or (score == best_score and idx < best_idx):
+                    best_score, best_idx, best_move = score, idx, move
+            else:
+                unevaluated.append((idx, move, raw))
+
+        unevaluated.sort(key=lambda item: (-item[2], item[0]))
+        max_bonus = 8.0 if losing else 0.0
+        for idx, move, raw in unevaluated:
+            upper = raw + max_bonus
+            if upper < best_score:
+                break
+            if upper == best_score and idx > best_idx:
+                continue
             board.push(move)
             try:
-                if board.is_checkmate():
-                    score += 1000.0
-                else:
-                    is_draw_now = (
-                        board.is_stalemate()
-                        or board.is_repetition(3)
-                        or board.can_claim_threefold_repetition()
-                        or board.is_fifty_moves()
-                        or board.can_claim_fifty_moves()
-                        or board.is_insufficient_material()
-                    )
-                    is_rep2 = (not is_draw_now) and board.is_repetition(2)
-                    if winning:
-                        if is_draw_now:
-                            score -= 25.0
-                        elif is_rep2:
-                            score -= 6.0
-                    elif losing:
-                        if is_draw_now:
-                            score += 8.0
-                        elif is_rep2:
-                            score += 1.5
-                    else:
-                        if is_draw_now:
-                            score -= 2.0
-                        elif is_rep2:
-                            score -= 0.75
+                score = raw + _non_mate_adjustment(board, winning, losing)
             finally:
                 board.pop()
-            if score > best_score:
-                best_score = score
-                best_move = move
+            if score > best_score or (score == best_score and idx < best_idx):
+                best_score, best_idx, best_move = score, idx, move
         return best_move
 
 

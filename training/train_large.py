@@ -34,72 +34,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from preprocess.core import MOVE_ID
+from training.data import policy_weights
 from training.fast_cuda import FastPolicyValueBF16
-from training.model import CONFIGS, Config, PolicyValue
-
-# Fast tuple lookup for legal move IDs (avoids move.uci() string formatting)
-_MOVE_ID_BY_TUPLE = {}
-for _uci, _mid in MOVE_ID.items():
-    _m = chess.Move.from_uci(_uci)
-    _MOVE_ID_BY_TUPLE[(_m.from_square, _m.to_square, _m.promotion)] = _mid
+from training.legal import packed_mask_from_tokens
+from training.model import CONFIGS, Config, PolicyValue, build_adamw
 
 
 def fast_packed_legal_mask(tokens_row: np.ndarray) -> np.ndarray:
     """Fast bitboard legal mask for a canonical white-to-move 69-token row, packed as 246 uint8 bytes."""
-    board = chess.Board(None)
-    pawns = knights = bishops = rooks = queens = kings = 0
-    occ_w = occ_b = 0
-    for sq in range(64):
-        t = int(tokens_row[sq])
-        if t == 1:
-            continue
-        bit = 1 << sq
-        if t < 8:
-            occ_w |= bit
-            pt = t - 1
-        else:
-            occ_b |= bit
-            pt = t - 7
-        if pt == 1:
-            pawns |= bit
-        elif pt == 2:
-            knights |= bit
-        elif pt == 3:
-            bishops |= bit
-        elif pt == 4:
-            rooks |= bit
-        elif pt == 5:
-            queens |= bit
-        else:
-            kings |= bit
-    board.pawns = pawns
-    board.knights = knights
-    board.bishops = bishops
-    board.rooks = rooks
-    board.queens = queens
-    board.kings = kings
-    board.occupied_co[chess.WHITE] = occ_w
-    board.occupied_co[chess.BLACK] = occ_b
-    board.occupied = occ_w | occ_b
-    board.turn = chess.WHITE
-    cr = 0
-    if int(tokens_row[64]) == 15:
-        cr |= chess.BB_H1
-    if int(tokens_row[65]) == 15:
-        cr |= chess.BB_A1
-    if int(tokens_row[66]) == 15:
-        cr |= chess.BB_H8
-    if int(tokens_row[67]) == 15:
-        cr |= chess.BB_A8
-    board.castling_rights = cr
-    ep_tok = int(tokens_row[68])
-    board.ep_square = None if ep_tok == 16 else chess.square(ep_tok - 17, 5)
-
-    packed = np.zeros(246, dtype=np.uint8)
-    for m in board.legal_moves:
-        mid = _MOVE_ID_BY_TUPLE[(m.from_square, m.to_square, m.promotion)]
-        packed[mid >> 3] |= 1 << (mid & 7)
-    return packed
+    return packed_mask_from_tokens(tokens_row, validate=False)
 
 
 def _compute_packed_masks_batch(tokens_batch: np.ndarray) -> np.ndarray:
@@ -115,6 +58,11 @@ def unpack_legal_masks(packed: np.ndarray) -> np.ndarray:
     return np.unpackbits(packed, axis=1, bitorder="little").astype(np.bool_)
 
 
+def unpack_legal_masks_gpu(packed_gpu: torch.Tensor, bit_shifts: torch.Tensor) -> torch.Tensor:
+    """Unpack little-endian uint8 [B, 246] legal masks directly on GPU -> bool [B, 1968]."""
+    return ((packed_gpu.unsqueeze(-1) >> bit_shifts) & 1).bool().reshape(packed_gpu.shape[0], 1968)
+
+
 def compute_policy_keep_mask(cp: np.ndarray, mate: np.ndarray, min_policy_cp: float = -600.0) -> np.ndarray:
     """Keep policy supervision on playable and winning positions (including opponent blunders),
     while filtering out policy loss on positions where our side is already dead lost or getting mated.
@@ -127,7 +75,37 @@ def compute_policy_keep_mask(cp: np.ndarray, mate: np.ndarray, min_policy_cp: fl
     return keep.astype(np.float32)
 
 
-def _extract_split(npz_path: Path, split_id: int, min_policy_cp: float = -600.0):
+def compute_distill_alphas(
+    base_alpha: float,
+    is_mate: torch.Tensor,
+    vt: torch.Tensor,
+    vd: torch.Tensor,
+    t_gt_prob: torch.Tensor,
+    gate_teacher: bool = True,
+    teacher_min_gt_prob: float = 0.02,
+) -> torch.Tensor:
+    """Per-position teacher distillation weight in [0, base_alpha].
+
+    - On proven forced mates (mate != 0), trust exact Stockfish ground truth (alpha = 0).
+    - On clearly winning positions (vt >= 0.60, ~+162 cp) where the frozen medium teacher
+      assigns < teacher_min_gt_prob to Stockfish's best move, downweight teacher KL by 4x
+      so the 156M student surpasses the 50M teacher's tactical blind spots.
+    """
+    alphas = torch.full_like(vt, float(base_alpha))
+    if not gate_teacher or base_alpha <= 0.0:
+        return alphas
+    blindspot = (~is_mate) & (vd > 0.5) & (vt >= 0.60) & (t_gt_prob < teacher_min_gt_prob)
+    alphas = torch.where(blindspot, alphas * 0.25, alphas)
+    alphas = torch.where(is_mate, torch.zeros_like(alphas), alphas)
+    return alphas
+
+
+def _extract_split(
+    npz_path: Path,
+    split_id: int,
+    min_policy_cp: float = -600.0,
+    mate_policy_weight: float = 1.5,
+):
     with np.load(npz_path, allow_pickle=False) as d:
         mask = d["split"] == split_id
         if not np.any(mask):
@@ -144,29 +122,47 @@ def _extract_split(npz_path: Path, split_id: int, min_policy_cp: float = -600.0)
         has_cp = (~has_mate) & np.isfinite(cp)
         val[has_cp] = 1.0 / (1.0 + np.exp(-np.clip(cp[has_cp] / 400.0, -20.0, 20.0)))
         vld[has_cp] = 1.0
-        pol_keep = compute_policy_keep_mask(cp, mate, min_policy_cp=min_policy_cp)
-        return tok, lbl, val, vld, pol_keep
+        pol_w = policy_weights(cp, mate, min_policy_cp=min_policy_cp, mate_policy_weight=mate_policy_weight)
+        return tok, lbl, val, vld, pol_w, has_mate
 
 
-def _raw_batch_iterator(data_dir: Path, micro_batch: int, seed: int, start_epoch: int = 0, min_policy_cp: float = -600.0):
+def _raw_batch_iterator(
+    data_dir: Path,
+    micro_batch: int,
+    seed: int,
+    start_epoch: int = 0,
+    start_shard_cursor: int = 0,
+    min_policy_cp: float = -600.0,
+    mate_policy_weight: float = 1.5,
+):
     epoch = start_epoch
+    group_size = 4
     while True:
         shards = sorted(data_dir.glob("shard-*.npz"))
         if not shards:
             raise FileNotFoundError(f"No shard-*.npz found in {data_dir}")
+        n_shards = len(shards)
         rng = np.random.default_rng(seed + epoch * 7919)
-        order = rng.permutation(len(shards))
-        group_size = 4
-        for g_start in range(0, len(order), group_size):
-            tok_l, lbl_l, val_l, vld_l, pm_l = [], [], [], [], []
-            for idx in order[g_start:g_start + group_size]:
-                chunk = _extract_split(shards[int(idx)], 0, min_policy_cp=min_policy_cp)
+        order = rng.permutation(n_shards)
+        init_g = 0
+        if epoch == start_epoch and 0 < start_shard_cursor < n_shards:
+            init_g = (start_shard_cursor // group_size) * group_size
+        for g_start in range(init_g, n_shards, group_size):
+            tok_l, lbl_l, val_l, vld_l, pm_l, mt_l = [], [], [], [], [], []
+            g_end = min(n_shards, g_start + group_size)
+            for idx in order[g_start:g_end]:
+                chunk = _extract_split(
+                    shards[int(idx)], 0,
+                    min_policy_cp=min_policy_cp,
+                    mate_policy_weight=mate_policy_weight,
+                )
                 if chunk is not None:
                     tok_l.append(chunk[0])
                     lbl_l.append(chunk[1])
                     val_l.append(chunk[2])
                     vld_l.append(chunk[3])
                     pm_l.append(chunk[4])
+                    mt_l.append(chunk[5])
             if not tok_l:
                 continue
             tok = np.concatenate(tok_l, axis=0)
@@ -174,11 +170,17 @@ def _raw_batch_iterator(data_dir: Path, micro_batch: int, seed: int, start_epoch
             val = np.concatenate(val_l, axis=0)
             vld = np.concatenate(vld_l, axis=0)
             pm = np.concatenate(pm_l, axis=0)
+            mt = np.concatenate(mt_l, axis=0)
             perm = rng.permutation(len(tok))
             n_full = (len(perm) // micro_batch) * micro_batch
+            next_cursor = 0 if g_end >= n_shards else g_end
+            next_ep = epoch + 1 if g_end >= n_shards else epoch
             for pos in range(0, n_full, micro_batch):
                 sel = perm[pos:pos + micro_batch]
-                yield epoch, len(shards), tok[sel], lbl[sel], val[sel], vld[sel], pm[sel]
+                is_last_in_epoch = (g_end >= n_shards) and (pos + micro_batch >= n_full)
+                rep_ep = next_ep if is_last_in_epoch else epoch
+                rep_cur = next_cursor if (pos + micro_batch >= n_full) else g_start
+                yield rep_ep, n_shards, rep_cur, tok[sel], lbl[sel], val[sel], vld[sel], pm[sel], mt[sel]
         epoch += 1
 
 
@@ -187,43 +189,58 @@ def shard_batch_iterator(
     micro_batch: int,
     seed: int,
     start_epoch: int = 0,
+    start_shard_cursor: int = 0,
     min_policy_cp: float = -600.0,
+    mate_policy_weight: float = 1.5,
     mask_workers: int = 6,
     prefetch: int = 32,
+    return_packed: bool = False,
 ):
     """Streams shuffled micro-batches with async parallel CPU legal-mask generation."""
-    raw = _raw_batch_iterator(data_dir, micro_batch, seed, start_epoch=start_epoch, min_policy_cp=min_policy_cp)
+    raw = _raw_batch_iterator(
+        data_dir,
+        micro_batch,
+        seed,
+        start_epoch=start_epoch,
+        start_shard_cursor=start_shard_cursor,
+        min_policy_cp=min_policy_cp,
+        mate_policy_weight=mate_policy_weight,
+    )
     if mask_workers <= 0:
-        for epoch, n_sh, tok, lbl, val, vld, pm in raw:
+        for epoch, n_sh, cur_sh, tok, lbl, val, vld, pm, mt in raw:
             packed = _compute_packed_masks_batch(tok)
-            yield epoch, n_sh, tok, lbl, val, vld, pm, unpack_legal_masks(packed)
+            masks_out = packed if return_packed else unpack_legal_masks(packed)
+            yield epoch, n_sh, cur_sh, tok, lbl, val, vld, pm, mt, masks_out
         return
 
     with concurrent.futures.ProcessPoolExecutor(max_workers=mask_workers) as pool:
         queue = deque()
         for _ in range(prefetch):
             item = next(raw)
-            fut = pool.submit(_compute_packed_masks_batch, item[2])
+            fut = pool.submit(_compute_packed_masks_batch, item[3])
             queue.append((item, fut))
         while True:
             item, fut = queue.popleft()
             next_item = next(raw)
-            queue.append((next_item, pool.submit(_compute_packed_masks_batch, next_item[2])))
-            epoch, n_sh, tok, lbl, val, vld, pm = item
-            yield epoch, n_sh, tok, lbl, val, vld, pm, unpack_legal_masks(fut.result())
+            queue.append((next_item, pool.submit(_compute_packed_masks_batch, next_item[3])))
+            epoch, n_sh, cur_sh, tok, lbl, val, vld, pm, mt = item
+            packed = fut.result()
+            masks_out = packed if return_packed else unpack_legal_masks(packed)
+            yield epoch, n_sh, cur_sh, tok, lbl, val, vld, pm, mt, masks_out
 
 
 def load_val_set(data_dir: Path, max_positions: int = 8192, mask_workers: int = 6):
     shards = sorted(data_dir.glob("shard-*.npz"))
-    tok_l, lbl_l, val_l, vld_l = [], [], [], []
+    tok_l, lbl_l, val_l, vld_l, keep_l = [], [], [], [], []
     count = 0
     for sp in shards:
-        chunk = _extract_split(sp, 1)
+        chunk = _extract_split(sp, 1, mate_policy_weight=1.0)
         if chunk is not None:
             tok_l.append(chunk[0])
             lbl_l.append(chunk[1])
             val_l.append(chunk[2])
             vld_l.append(chunk[3])
+            keep_l.append(chunk[4])
             count += len(chunk[0])
             if count >= max_positions:
                 break
@@ -233,6 +250,7 @@ def load_val_set(data_dir: Path, max_positions: int = 8192, mask_workers: int = 
     lbl = np.concatenate(lbl_l, axis=0)[:max_positions]
     val = np.concatenate(val_l, axis=0)[:max_positions]
     vld = np.concatenate(vld_l, axis=0)[:max_positions]
+    keep = np.concatenate(keep_l, axis=0)[:max_positions]
     if mask_workers > 1 and len(tok) >= 512:
         chunks = np.array_split(tok, mask_workers)
         with concurrent.futures.ProcessPoolExecutor(max_workers=mask_workers) as pool:
@@ -240,7 +258,7 @@ def load_val_set(data_dir: Path, max_positions: int = 8192, mask_workers: int = 
     else:
         packed = _compute_packed_masks_batch(tok)
     masks = unpack_legal_masks(packed)
-    return tok, lbl, val, vld, masks
+    return tok, lbl, val, vld, masks, keep
 
 
 @torch.inference_mode()
@@ -249,9 +267,11 @@ def eval_val(model: PolicyValue, val_data, device: str, batch_size: int = 128) -
         return {}
     was_train = model.training
     model.eval()
-    tok_all, lbl_all, val_all, vld_all, mask_all = val_data
+    tok_all, lbl_all, val_all, vld_all, mask_all = val_data[:5]
+    keep_all = val_data[5] if len(val_data) > 5 else None
     n_total = len(tok_all)
     pol_sum = val_sum = vld_sum = top1_sum = 0.0
+    play_top1_sum = play_cnt = 0.0
     use_bf16 = device.startswith("cuda")
     for s in range(0, n_total, batch_size):
         tok = torch.as_tensor(tok_all[s:s + batch_size], dtype=torch.long, device=device)
@@ -265,14 +285,22 @@ def eval_val(model: PolicyValue, val_data, device: str, batch_size: int = 128) -
         pol_sum += float(F.cross_entropy(lg_m, lbl, reduction="sum").item())
         val_sum += float((F.binary_cross_entropy_with_logits(vp.float(), vt, reduction="none") * vd).sum().item())
         vld_sum += float(vd.sum().item())
-        top1_sum += float((lg_m.argmax(-1) == lbl).sum().item())
+        hits = (lg_m.argmax(-1) == lbl).float()
+        top1_sum += float(hits.sum().item())
+        if keep_all is not None:
+            kp = torch.as_tensor(keep_all[s:s + batch_size] > 0.0, dtype=torch.float32, device=device)
+            play_top1_sum += float((hits * kp).sum().item())
+            play_cnt += float(kp.sum().item())
     model.train(was_train)
-    return dict(
+    out = dict(
         val_policy=round(pol_sum / n_total, 4),
         val_value=round(val_sum / max(1.0, vld_sum), 4),
         val_top1=round(top1_sum / n_total, 4),
         val_positions=n_total,
     )
+    if keep_all is not None and play_cnt > 0:
+        out["val_playable_top1"] = round(play_top1_sum / play_cnt, 4)
+    return out
 
 
 @torch.inference_mode()
@@ -294,19 +322,29 @@ def eval_val_with_ema(
             res["ema_val_policy"] = ema_res["val_policy"]
             res["ema_val_value"] = ema_res["val_value"]
             res["ema_val_top1"] = ema_res["val_top1"]
+            if "val_playable_top1" in ema_res:
+                res["ema_val_playable_top1"] = ema_res["val_playable_top1"]
         finally:
             model.load_state_dict(saved, strict=True)
     return res
 
 
 def update_cpu_ema(ema_state: dict[str, torch.Tensor], model: PolicyValue, decay: float):
+    """Non-stalling batched D2H EMA update using vectorized multi-tensor CPU lerp."""
     with torch.no_grad():
-        for k, v in model.state_dict().items():
-            v_cpu = v.detach().to("cpu", dtype=torch.float32)
+        items = list(model.state_dict().items())
+        staged = [(k, v.detach().to("cpu", dtype=torch.float32, non_blocking=True)) for k, v in items]
+        if items and items[0][1].is_cuda:
+            torch.cuda.current_stream(items[0][1].device).synchronize()
+        existing_ema, existing_src = [], []
+        for k, v_cpu in staged:
             if k in ema_state:
-                ema_state[k].mul_(decay).add_(v_cpu, alpha=1.0 - decay)
+                existing_ema.append(ema_state[k])
+                existing_src.append(v_cpu)
             else:
                 ema_state[k] = v_cpu.clone()
+        if existing_ema:
+            torch._foreach_lerp_(existing_ema, existing_src, 1.0 - decay)
 
 
 def save_ckpt(
@@ -321,6 +359,9 @@ def save_ckpt(
     eff_bs: int,
     metrics: dict,
     include_optimizer: bool = True,
+    epoch_seed_base: int | None = None,
+    shard_cursor: int = 0,
+    shard_count: int = 0,
 ):
     payload = dict(
         config=asdict(model.config),
@@ -334,7 +375,11 @@ def save_ckpt(
         masked_policy=True,
         stage="large-distill-supervised-masked",
         metrics=metrics,
+        shard_cursor=int(shard_cursor),
+        shard_count=int(shard_count),
     )
+    if epoch_seed_base is not None:
+        payload["epoch_seed_base"] = int(epoch_seed_base)
     if include_optimizer:
         payload["optimizer"] = optimizer.state_dict()
     tmp = path.with_suffix(".tmp")
@@ -360,11 +405,18 @@ def main():
     ap.add_argument("--min-lr", type=float, default=1.5e-5)
     ap.add_argument("--warmup-steps", type=int, default=500)
     ap.add_argument("--weight-decay", type=float, default=0.05)
+    ap.add_argument("--decouple-wd", action=argparse.BooleanOptionalAction, default=True,
+                    help="Exclude LayerNorm, biases, and embeddings from AdamW weight decay on fresh/upgraded schedules")
     ap.add_argument("--distill-start", type=float, default=0.50)
     ap.add_argument("--distill-end", type=float, default=0.15)
     ap.add_argument("--distill-anneal-steps", type=int, default=40000)
+    ap.add_argument("--gate-teacher", action=argparse.BooleanOptionalAction, default=True,
+                    help="Disable teacher KL on forced mates and downweight teacher tactical blind spots")
+    ap.add_argument("--teacher-min-gt-prob", type=float, default=0.02)
     ap.add_argument("--value-weight", type=float, default=0.50)
     ap.add_argument("--min-policy-cp", type=float, default=-600.0)
+    ap.add_argument("--mate-policy-weight", type=float, default=1.5,
+                    help="Policy loss upweighting for forced-mate conversion positions (>=1.0)")
     ap.add_argument("--ema-decay", type=float, default=0.998)
     ap.add_argument("--ema-every", type=int, default=10)
     ap.add_argument("--eval-every", type=int, default=1000)
@@ -383,53 +435,73 @@ def main():
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_bf16 = device == "cuda"
+    if use_bf16:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     torch.manual_seed(args.seed)
 
     cfg = CONFIGS[args.config]
     model = PolicyValue(cfg).to(device).train()
     n_params = sum(p.numel() for p in model.parameters())
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=args.lr,
-        betas=(0.9, 0.95),
-        weight_decay=args.weight_decay,
-    )
 
     step = 0
     consumed = 0
     start_epoch = 0
+    start_shard_cursor = 0
+    epoch_seed_base = args.seed
     schedule_start = 0
     eff_bs = args.micro_batch * args.accum
     ema_state: dict[str, torch.Tensor] = {}
+    total_shards_on_disk = len(list(Path(args.data).glob("shard-*.npz")))
 
     if latest_path.is_file():
         ck = torch.load(latest_path, map_location="cpu", weights_only=True)
         was_masked = bool(ck.get("masked_policy", False))
         prev_eff_bs = int(ck.get("eff_bs", 256))
-        # Load EMA weights + reset optimizer/schedule when transitioning unmasked->masked or changing eff_bs!
-        if was_masked and prev_eff_bs == eff_bs:
-            model.load_state_dict(ck["model"])
-            if "optimizer" in ck:
-                optimizer.load_state_dict(ck["optimizer"])
-            ema_state = {k: v.float().clone() for k, v in ck.get("ema", ck["model"]).items()}
-            schedule_start = int(ck.get("schedule_start", 0))
-            note = f"restored masked optimizer + schedule (eff_bs={eff_bs})"
-        else:
-            src_w = ck.get("ema", ck["model"])
-            model.load_state_dict(src_w)
-            ema_state = {k: v.float().clone() for k, v in src_w.items()}
-            schedule_start = int(ck.get("step", 0))
-            reason = "unmasked->LEGAL-MASKED" if not was_masked else f"eff_bs {prev_eff_bs}->{eff_bs}"
-            note = f"upgraded {reason} (loaded EMA weights, reset optimizer & schedule at step {schedule_start:,})"
         step = int(ck.get("step", 0))
         consumed = int(ck.get("consumed", 0))
         start_epoch = int(ck.get("epoch", 0))
+        if "epoch_seed_base" in ck:
+            epoch_seed_base = int(ck["epoch_seed_base"])
+            if int(ck.get("shard_count", 0)) == total_shards_on_disk and total_shards_on_disk > 0:
+                start_shard_cursor = int(ck.get("shard_cursor", 0)) % total_shards_on_disk
+        else:
+            epoch_seed_base = args.seed + step
+        # Load EMA weights + reset optimizer/schedule when transitioning unmasked->masked or changing eff_bs!
+        if was_masked and prev_eff_bs == eff_bs:
+            model.load_state_dict(ck["model"])
+            opt_state = ck.get("optimizer")
+            optimizer = build_adamw(
+                model, lr=args.lr, weight_decay=args.weight_decay,
+                betas=(0.9, 0.95), decouple_wd=args.decouple_wd, ref_opt_state=opt_state,
+            )
+            if opt_state is not None:
+                optimizer.load_state_dict(opt_state)
+            ema_state = {k: v.float().clone() for k, v in ck.get("ema", ck["model"]).items()}
+            schedule_start = int(ck.get("schedule_start", 0))
+            note = f"restored masked optimizer + schedule (eff_bs={eff_bs}, shard_cursor={start_shard_cursor}/{total_shards_on_disk})"
+        else:
+            src_w = ck.get("ema", ck["model"])
+            model.load_state_dict(src_w)
+            optimizer = build_adamw(
+                model, lr=args.lr, weight_decay=args.weight_decay,
+                betas=(0.9, 0.95), decouple_wd=args.decouple_wd,
+            )
+            ema_state = {k: v.float().clone() for k, v in src_w.items()}
+            schedule_start = step
+            reason = "unmasked->LEGAL-MASKED" if not was_masked else f"eff_bs {prev_eff_bs}->{eff_bs}"
+            note = f"upgraded {reason} (loaded EMA weights, reset optimizer & schedule at step {schedule_start:,})"
         print(f"Resumed {args.config} from {latest_path} at step={step:,} consumed={consumed:,} ({note})", flush=True)
     else:
         if args.init_checkpoint and Path(args.init_checkpoint).is_file():
             ck = torch.load(args.init_checkpoint, map_location="cpu", weights_only=True)
             model.load_state_dict(ck["model"])
             print(f"Initialized {args.config} from {args.init_checkpoint}", flush=True)
+        optimizer = build_adamw(
+            model, lr=args.lr, weight_decay=args.weight_decay,
+            betas=(0.9, 0.95), decouple_wd=args.decouple_wd,
+        )
         ema_state = {k: v.detach().cpu().float().clone() for k, v in model.state_dict().items()}
 
     # Load frozen teacher in pure BF16 (~150 MB VRAM for medium)
@@ -443,7 +515,8 @@ def main():
     print(
         f"=== Pawnstar {args.config} LEGAL-MASKED ({n_params:,} params) | teacher={Path(args.teacher).name} | "
         f"eff_bs={eff_bs} ({args.micro_batch}x{args.accum}) | mask_workers={args.mask_workers} | "
-        f"lr={args.lr}->{args.min_lr} | distill={args.distill_start}->{args.distill_end} ===",
+        f"lr={args.lr}->{args.min_lr} | distill={args.distill_start}->{args.distill_end} "
+        f"(gate_teacher={args.gate_teacher}, mate_w={args.mate_policy_weight}) ===",
         flush=True,
     )
 
@@ -451,20 +524,27 @@ def main():
     init_val = eval_val_with_ema(model, ema_state, val_data, device)
     print(f"  [INIT MASKED VAL step {step:7d}] {init_val}", flush=True)
 
+    use_gpu_unpack = device == "cuda"
+    bit_shifts = torch.arange(8, dtype=torch.uint8, device=device) if use_gpu_unpack else None
     data_iter = shard_batch_iterator(
         Path(args.data),
         args.micro_batch,
-        args.seed + step,
+        epoch_seed_base,
         start_epoch=start_epoch,
+        start_shard_cursor=start_shard_cursor,
         min_policy_cp=args.min_policy_cp,
+        mate_policy_weight=args.mate_policy_weight,
         mask_workers=args.mask_workers,
+        return_packed=use_gpu_unpack,
     )
     t_start = time.monotonic()
     t_window = t_start
     steps_in_window = 0
     steps_run = 0
     cur_epoch = start_epoch
-    n_shards = 0
+    cur_shard_cursor = start_shard_cursor
+    n_shards = total_shards_on_disk
+    model_params = list(model.parameters())
 
     while True:
         if args.max_steps > 0 and steps_run >= args.max_steps:
@@ -491,16 +571,21 @@ def main():
         alpha = args.distill_start + (args.distill_end - args.distill_start) * d_prog
 
         optimizer.zero_grad(set_to_none=True)
-        tot_loss = tot_ce = tot_kl = tot_val = 0.0
+        metrics_t = torch.zeros(4, dtype=torch.float32, device=device)
 
         for _ in range(args.accum):
-            cur_epoch, n_shards, tok_np, lbl_np, val_np, vld_np, pm_np, msk_np = next(data_iter)
+            cur_epoch, n_shards, cur_shard_cursor, tok_np, lbl_np, val_np, vld_np, pm_np, mt_np, msk_np = next(data_iter)
             tok = torch.as_tensor(tok_np, dtype=torch.long, device=device)
             lbl = torch.as_tensor(lbl_np, dtype=torch.long, device=device)
             vt = torch.as_tensor(val_np, dtype=torch.float32, device=device)
             vd = torch.as_tensor(vld_np, dtype=torch.float32, device=device)
             pm = torch.as_tensor(pm_np, dtype=torch.float32, device=device)
-            msk = torch.as_tensor(msk_np, dtype=torch.bool, device=device)
+            is_mate = torch.as_tensor(mt_np, dtype=torch.bool, device=device)
+            if use_gpu_unpack:
+                packed_gpu = torch.as_tensor(msk_np, dtype=torch.uint8, device=device)
+                msk = unpack_legal_masks_gpu(packed_gpu, bit_shifts)
+            else:
+                msk = torch.as_tensor(msk_np, dtype=torch.bool, device=device)
 
             with torch.no_grad():
                 t_logits, t_val_logits = teacher(tok)
@@ -508,6 +593,12 @@ def main():
                 t_logp = t_logits.masked_fill(~msk, -1e9).log_softmax(dim=-1)
                 t_p = t_logp.exp()
                 t_wp = torch.sigmoid(t_val_logits)
+                t_gt_prob = t_p.gather(1, lbl.unsqueeze(1)).squeeze(1)
+                alpha_row = compute_distill_alphas(
+                    alpha, is_mate, vt, vd, t_gt_prob,
+                    gate_teacher=args.gate_teacher,
+                    teacher_min_gt_prob=args.teacher_min_gt_prob,
+                )
 
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 s_logits, s_val = model(tok)
@@ -515,27 +606,33 @@ def main():
             # LEGAL-MASKED student policy: 100% gradient capacity on ranking legal moves!
             s_logp = s_logits.float().masked_fill(~msk, -1e9).log_softmax(dim=-1)
             pm_denom = pm.sum().clamp_min(1.0)
-            loss_ce = (F.nll_loss(s_logp, lbl, reduction="none") * pm).sum() / pm_denom
-            loss_kl = ((t_p * (t_logp - s_logp)).sum(dim=-1) * pm).sum() / pm_denom
-            loss_pol = (1.0 - alpha) * loss_ce + alpha * loss_kl
+            ce_per = F.nll_loss(s_logp, lbl, reduction="none")
+            kl_per = (t_p * (t_logp - s_logp)).sum(dim=-1)
+            pol_per = (1.0 - alpha_row) * ce_per + alpha_row * kl_per
+            loss_ce = (ce_per * pm).sum() / pm_denom
+            loss_kl = (kl_per * pm).sum() / pm_denom
+            loss_pol = (pol_per * pm).sum() / pm_denom
 
             # Hybrid value target: keep 100% of positions (including lost ones) so PUCT sees losing evals
-            blended_val = torch.where(vd > 0.5, (1.0 - alpha) * vt + alpha * t_wp, t_wp)
+            blended_val = torch.where(vd > 0.5, (1.0 - alpha_row) * vt + alpha_row * t_wp, t_wp)
             loss_val = F.binary_cross_entropy_with_logits(s_val.float(), blended_val)
 
             loss = (loss_pol + args.value_weight * loss_val) / args.accum
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Nonfinite loss at step {step}")
             loss.backward()
 
-            tot_loss += float(loss.detach())
-            tot_ce += float(loss_ce.detach()) / args.accum
-            tot_kl += float(loss_kl.detach()) / args.accum
-            tot_val += float(loss_val.detach()) / args.accum
+            with torch.no_grad():
+                metrics_t[0] += loss.detach()
+                metrics_t[1] += loss_ce.detach() / args.accum
+                metrics_t[2] += loss_kl.detach() / args.accum
+                metrics_t[3] += loss_val.detach() / args.accum
             consumed += len(tok_np)
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        torch.nn.utils.clip_grad_norm_(model_params, 1.0, error_if_nonfinite=True)
         optimizer.step()
+        m_cpu = metrics_t.cpu().numpy()
+        tot_loss, tot_ce, tot_kl, tot_val = float(m_cpu[0]), float(m_cpu[1]), float(m_cpu[2]), float(m_cpu[3])
+        if not math.isfinite(tot_loss):
+            raise RuntimeError(f"Nonfinite loss at step {step}")
 
         if step % args.ema_every == 0:
             eff_decay = args.ema_decay ** args.ema_every
@@ -545,6 +642,7 @@ def main():
             step=step,
             epoch=cur_epoch,
             shards=n_shards,
+            shard_cursor=cur_shard_cursor,
             consumed=consumed,
             loss=round(tot_loss, 4),
             ce=round(tot_ce, 4),
@@ -580,11 +678,13 @@ def main():
             save_ckpt(
                 latest_path, model, ema_state, optimizer, step, consumed, cur_epoch,
                 schedule_start, eff_bs, metrics, include_optimizer=True,
+                epoch_seed_base=epoch_seed_base, shard_cursor=cur_shard_cursor, shard_count=n_shards,
             )
             mile_path = ckpt_dir / f"large-step-{step:07d}.pt"
             save_ckpt(
                 mile_path, model, ema_state, optimizer, step, consumed, cur_epoch,
                 schedule_start, eff_bs, metrics, include_optimizer=False,
+                epoch_seed_base=epoch_seed_base, shard_cursor=cur_shard_cursor, shard_count=n_shards,
             )
             print(f"  [SAVED] {mile_path.name} + latest.pt", flush=True)
 

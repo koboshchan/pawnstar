@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.nn import functional as F
-from training.model import Config, PolicyValue
+from training.model import Config, PolicyValue, build_adamw
 from training.rl.search import Network
 from training.rl.selfplay import selfplay, save_replay, load_replay
 from training.rl.evaluate import evaluate
@@ -28,15 +28,21 @@ def load_model(path, device="cpu", require_ema=False, supervised=False):
 
 def batch(records, indices, device):
     rows = [records[int(i)] for i in indices]
+    n = len(rows)
     tokens = torch.as_tensor(np.stack([r[0] for r in rows]), dtype=torch.long, device=device)
-    mask = torch.zeros((len(rows), 1968), dtype=torch.bool, device=device)
-    pi = torch.zeros((len(rows), 1968), device=device)
-    for i, row in enumerate(rows):
-        ids = torch.as_tensor(row[1], dtype=torch.long, device=device)
-        mask[i, ids] = True
-        pi[i, ids] = torch.as_tensor(row[2], dtype=torch.float32, device=device)
-    value = torch.tensor([r[3] for r in rows], device=device)
-    valid = torch.tensor([r[4] for r in rows], device=device)
+    mask_np = np.zeros((n, 1968), dtype=np.bool_)
+    pi_np = np.zeros((n, 1968), dtype=np.float32)
+    lengths = np.array([len(r[1]) for r in rows], dtype=np.int64)
+    if int(lengths.sum()) > 0:
+        row_ix = np.repeat(np.arange(n, dtype=np.int64), lengths)
+        col_ix = np.concatenate([np.asarray(r[1], dtype=np.int64) for r in rows])
+        vals = np.concatenate([np.asarray(r[2], dtype=np.float32) for r in rows])
+        mask_np[row_ix, col_ix] = True
+        pi_np[row_ix, col_ix] = vals
+    mask = torch.as_tensor(mask_np, dtype=torch.bool, device=device)
+    pi = torch.as_tensor(pi_np, dtype=torch.float32, device=device)
+    value = torch.as_tensor(np.array([r[3] for r in rows], dtype=np.float32), device=device)
+    valid = torch.as_tensor(np.array([r[4] for r in rows], dtype=np.float32), device=device)
     return tokens, mask, pi, value, valid
 
 
@@ -159,7 +165,7 @@ def main():
         total_steps = min(args.steps, cap)
     print(f"distill pool_positions={len(records)} (fresh={len(fresh_records)}, extra_shards={len(args.extra_replay)}, policy_temp={args.policy_temp}) total_steps={total_steps}", flush=True)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.01)
+    optimizer = build_adamw(model, lr=args.lr, weight_decay=.01, decouple_wd=True)
     metrics = []
     warmup = max(1, int(0.05 * total_steps))
     for step in range(1, total_steps+1):

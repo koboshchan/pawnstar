@@ -30,9 +30,14 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-sys.path.insert(0, r"F:\pawnstar\pawnstar-train")
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 from preprocess.core import MOVE_ID
-from training.model import Config, PolicyValue
+from training.data import policy_weights
+from training.fast_cuda import FastPolicyValueBF16
+from training.legal import packed_mask_from_tokens
+from training.model import Config, PolicyValue, build_adamw
 
 # Precomputed bitboard move lookup tables (exact parity with preprocess.core.MOVE_ID)
 _MOVE_ID_WHITE = {}
@@ -87,21 +92,8 @@ def move_to_canonical_id(board: chess.Board, move: chess.Move) -> int:
 
 
 def tokens_to_legal_mask(tokens: np.ndarray) -> np.ndarray:
-    board = chess.Board(None)
-    for sq in range(64):
-        tok = int(tokens[sq])
-        if tok != 1:
-            board.set_piece_at(sq, chess.Piece((tok - 2) % 6 + 1, tok < 8))
-    board.turn = chess.WHITE
-    for tok, sq in zip(tokens[64:68], (chess.H1, chess.A1, chess.H8, chess.A8)):
-        if int(tok) == 15:
-            board.castling_rights |= chess.BB_SQUARES[sq]
-    ep = int(tokens[68])
-    board.ep_square = None if ep == 16 else chess.square(ep - 17, 5)
-    mask = np.zeros(1968, dtype=np.bool_)
-    for m in board.legal_moves:
-        mask[_MOVE_ID_WHITE[(m.from_square, m.to_square, m.promotion)]] = True
-    return mask
+    packed = packed_mask_from_tokens(tokens, validate=False)
+    return np.unpackbits(packed[None], axis=1, bitorder="little")[0].astype(np.bool_)
 
 
 def score_to_winprob_and_cp(pov_score):
@@ -520,11 +512,11 @@ def load_dagger_shards(shard_paths):
 
 class AnchorPool:
     """In-RAM pool of original Lichess supervised train positions (~500k rows, ~40 MB RAM)."""
-    def __init__(self, anchor_dir: Path):
+    def __init__(self, anchor_dir: Path, min_policy_cp: float = -600.0, mate_policy_weight: float = 1.5):
         shards = sorted(anchor_dir.glob("shard-*.npz"))
         if not shards:
             raise FileNotFoundError(f"No anchor shards in {anchor_dir}")
-        tok_l, lbl_l, val_l, valid_l = [], [], [], []
+        tok_l, lbl_l, val_l, valid_l, pw_l = [], [], [], [], []
         for sp in shards:
             with np.load(sp, allow_pickle=False) as d:
                 tr = d["split"] == 0
@@ -540,14 +532,17 @@ class AnchorPool:
                 has_cp = (~has_mate) & np.isfinite(cp)
                 val[has_cp] = 1.0 / (1.0 + np.exp(-np.clip(cp[has_cp] / 400.0, -20.0, 20.0)))
                 valid[has_cp] = 1.0
+                pw = policy_weights(cp, mate, min_policy_cp=min_policy_cp, mate_policy_weight=mate_policy_weight)
                 tok_l.append(tok)
                 lbl_l.append(lbl)
                 val_l.append(val)
                 valid_l.append(valid)
+                pw_l.append(pw)
         self.tokens = np.concatenate(tok_l, axis=0)
         self.labels = np.concatenate(lbl_l, axis=0)
         self.values = np.concatenate(val_l, axis=0)
         self.valids = np.concatenate(valid_l, axis=0)
+        self.pol_weights = np.concatenate(pw_l, axis=0)
         print(f"Loaded {len(self.tokens):,} Lichess supervised anchor positions from {len(shards)} shards.", flush=True)
 
     def sample(self, n: int, rng: np.random.Generator):
@@ -556,8 +551,10 @@ class AnchorPool:
         lbl = self.labels[idx]
         val = self.values[idx]
         valid = self.valids[idx]
-        masks = np.stack([tokens_to_legal_mask(tok[i]) for i in range(n)], axis=0)
-        return tok, masks, lbl, val, valid
+        pw = self.pol_weights[idx]
+        packed = np.stack([packed_mask_from_tokens(tok[i], validate=False) for i in range(n)], axis=0)
+        masks = np.unpackbits(packed, axis=1, bitorder="little").astype(np.bool_)
+        return tok, masks, lbl, val, valid, pw
 
 
 def train_dagger_round(
@@ -579,6 +576,11 @@ def train_dagger_round(
 ):
     """50/50 DAgger + Lichess anchor distillation in BF16 with EMA=0.99."""
     t0 = time.monotonic()
+    use_bf16 = device == "cuda"
+    if use_bf16:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
 
@@ -589,9 +591,10 @@ def train_dagger_round(
 
     model = load_policy_value(str(best_path), device, use_ema=True).requires_grad_(True)
     ema = deepcopy(model).requires_grad_(False)
-    anchor_model = load_policy_value(str(anchor_ckpt_path), device, use_ema=True).requires_grad_(False)
+    anchor_raw = load_policy_value(str(anchor_ckpt_path), "cpu", use_ema=True).requires_grad_(False)
+    anchor_model = FastPolicyValueBF16(anchor_raw).to(device).eval().requires_grad_(False) if use_bf16 else anchor_raw.to(device)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    opt = build_adamw(model, lr=lr, weight_decay=0.01, decouple_wd=True)
     warmup = max(1, int(0.05 * steps))
     snaps = []
     last_log = {}
@@ -621,7 +624,7 @@ def train_dagger_round(
             dw = d_w[di]
 
             # Supervised Lichess anchor half
-            at, am, al, av, avalid = anchor_pool.sample(half_anc, rng)
+            at, am, al, av, avalid, apw = anchor_pool.sample(half_anc, rng)
 
             tok_t = torch.as_tensor(np.concatenate([dt, at], axis=0), dtype=torch.long, device=device)
             mask_t = torch.as_tensor(np.concatenate([dm, am], axis=0), dtype=torch.bool, device=device)
@@ -633,17 +636,18 @@ def train_dagger_round(
                 device=device,
             )
             dw_t = torch.as_tensor(dw, dtype=torch.float32, device=device)
+            apw_t = torch.as_tensor(apw, dtype=torch.float32, device=device)
 
-            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            with torch.no_grad():
                 anc_logits, _ = anchor_model(tok_t)
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 logits, pred_val = model(tok_t)
 
             masked_logits = logits.float().masked_fill(~mask_t, -1e9)
             logp = masked_logits.log_softmax(-1)
             per_ce = -logp[torch.arange(micro_batch, device=device), lbl_t]
             dag_pol = (per_ce[:half_dag] * dw_t).sum() / dw_t.sum().clamp_min(1e-6)
-            anc_pol = per_ce[half_dag:].mean()
+            anc_pol = (per_ce[half_dag:] * apw_t).sum() / apw_t.sum().clamp_min(1.0)
 
             with torch.no_grad():
                 anc_logp = anc_logits.float().masked_fill(~mask_t, -1e9).log_softmax(-1)

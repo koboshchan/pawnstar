@@ -44,8 +44,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from preprocess.core import MOVE_ID
-from training.legal import mask_from_tokens
-from training.model import Config, PolicyValue
+from training.data import policy_weights
+from training.fast_cuda import FastPolicyValueBF16
+from training.legal import packed_mask_from_tokens
+from training.model import Config, PolicyValue, build_adamw
 from training.play import encode_board, legal_ids
 from training.rl.search import Network, search
 
@@ -356,8 +358,10 @@ def playout_cap_selfplay(
                     fpu_reduction=fpu_reduction,
                     return_q=True,
                     prune_targets=True,
+                    adaptive_dirichlet=True,
+                    return_best=True,
                 )
-                for i, (legal, pi_pruned, root_q) in zip(full_idx, full_res):
+                for i, (legal, pi_pruned, root_q, best_idx) in zip(full_idx, full_res):
                     b = boards[i]
                     fen = b.fen()
                     tok = encode_board(b)
@@ -365,7 +369,7 @@ def playout_cap_selfplay(
                     if ply < temp_plies:
                         choice = int(rng.choice(len(pi_pruned), p=pi_pruned))
                     else:
-                        choice = int(pi_pruned.argmax())
+                        choice = int(best_idx)
                     mv = legal[choice][0]
                     b.push(mv)
                     rep_draw = bool(
@@ -387,9 +391,10 @@ def playout_cap_selfplay(
                     fpu_reduction=fpu_reduction,
                     return_q=False,
                     prune_targets=False,
+                    return_best=True,
                 )
-                for i, (legal, pi_fast) in zip(fast_idx, fast_res):
-                    mv = legal[int(pi_fast.argmax())][0]
+                for i, (legal, _pi_fast, best_idx) in zip(fast_idx, fast_res):
+                    mv = legal[int(best_idx)][0]
                     boards[i].push(mv)
 
         for b, hist in zip(boards, histories):
@@ -409,6 +414,45 @@ def playout_cap_selfplay(
 
     elapsed = round(time.monotonic() - t0, 1)
     return recorded, dict(games=games, positions=len(recorded), results=results, elapsed_s=elapsed)
+
+
+def prioritize_audit_positions(dedup: list, max_audit: int, rng: np.random.Generator) -> tuple[list, list]:
+    """Select up to `max_audit` positions prioritizing repetition/stalemate blunders,
+    large search-Q vs outcome surprises, and high-entropy tactical decisions (80% top-leverage + 20% diverse tail).
+    """
+    if len(dedup) <= max_audit:
+        return list(dedup), []
+    if max_audit <= 0:
+        return [], list(dedup)
+
+    scores = np.empty(len(dedup), dtype=np.float64)
+    jitter = rng.uniform(0.0, 0.10, size=len(dedup))
+    for i, item in enumerate(dedup):
+        # item: (fen, tok, lids, pi_puct, v_hyb, valid, root_q, rep_draw)
+        pi_puct = np.asarray(item[3], dtype=np.float64)
+        v_hyb = float(item[4])
+        root_q = float(item[6])
+        rep_draw = bool(item[7])
+        p_pos = pi_puct[pi_puct > 1e-8]
+        entropy = float(-np.sum(p_pos * np.log(p_pos))) if len(p_pos) > 1 else 0.0
+        q_surprise = abs(v_hyb - root_q)
+        scores[i] = (10.0 if rep_draw else 0.0) + 2.5 * q_surprise + 0.35 * entropy + jitter[i]
+
+    order = np.argsort(-scores)
+    n_high = min(max_audit, max(1, int(round(0.80 * max_audit))))
+    high_idx = order[:n_high]
+    rem_idx = order[n_high:]
+    n_tail = max_audit - n_high
+    if n_tail > 0 and len(rem_idx) > 0:
+        perm = rng.permutation(len(rem_idx))
+        chosen_tail = rem_idx[perm[:n_tail]]
+        unused_tail = rem_idx[perm[n_tail:]]
+        audit_idx = np.concatenate([high_idx, chosen_tail])
+        skip_idx = unused_tail
+    else:
+        audit_idx = high_idx
+        skip_idx = rem_idx
+    return [dedup[int(i)] for i in audit_idx], [dedup[int(i)] for i in skip_idx]
 
 
 def audit_positions_with_sf19(
@@ -439,9 +483,7 @@ def audit_positions_with_sf19(
         seen.add(fen)
         dedup.append(item)
 
-    audit_count = min(len(dedup), max_audit)
-    to_audit = dedup[:audit_count]
-    unaudited = dedup[audit_count:]
+    to_audit, unaudited = prioritize_audit_positions(dedup, max_audit, rng)
 
     final_rows = []
     cats = [0, 0, 0]
@@ -546,11 +588,11 @@ def load_rl_shards(paths: list[Path]):
 class AnchorPool:
     """Compact in-RAM pool of original Lichess supervised training positions (split == 0)."""
 
-    def __init__(self, anchor_dir: Path, max_shards: int = 50):
+    def __init__(self, anchor_dir: Path, max_shards: int = 50, min_policy_cp: float = -600.0, mate_policy_weight: float = 1.5):
         paths = sorted(anchor_dir.glob("shard-*.npz"))[:max_shards]
         if not paths:
             raise FileNotFoundError(f"No anchor shard-*.npz in {anchor_dir}")
-        tok_l, lbl_l, val_l, vld_l = [], [], [], []
+        tok_l, lbl_l, val_l, vld_l, pw_l = [], [], [], [], []
         for p in paths:
             with np.load(p, allow_pickle=False) as d:
                 tr = d["split"] == 0
@@ -566,27 +608,55 @@ class AnchorPool:
                 has_cp = (~has_mate) & np.isfinite(cp)
                 val[has_cp] = 1.0 / (1.0 + np.exp(-np.clip(cp[has_cp] / 400.0, -20.0, 20.0)))
                 vld[has_cp] = 1.0
+                pw = policy_weights(cp, mate, min_policy_cp=min_policy_cp, mate_policy_weight=mate_policy_weight)
                 tok_l.append(tok)
                 lbl_l.append(lbl)
                 val_l.append(val)
                 vld_l.append(vld)
+                pw_l.append(pw)
         self.tokens = np.concatenate(tok_l, axis=0)
         self.labels = np.concatenate(lbl_l, axis=0)
         self.values = np.concatenate(val_l, axis=0)
         self.valids = np.concatenate(vld_l, axis=0)
+        self.pol_weights = np.concatenate(pw_l, axis=0)
         print(f"Loaded {len(self.tokens):,} Lichess supervised anchor positions from {len(paths)} shards.", flush=True)
 
-    def sample(self, n: int, rng: np.random.Generator, device: str):
+    def sample(self, n: int, rng: np.random.Generator, device: str, bit_shifts: torch.Tensor | None = None):
         idx = rng.integers(len(self.tokens), size=n)
         tok_np = self.tokens[idx]
-        masks_np = np.stack([mask_from_tokens(tok_np[i]) for i in range(n)], axis=0)
+        packed_np = np.stack([packed_mask_from_tokens(tok_np[i], validate=False) for i in range(n)], axis=0)
+        if bit_shifts is not None:
+            packed_t = torch.as_tensor(packed_np, dtype=torch.uint8, device=device)
+            masks_t = ((packed_t.unsqueeze(-1) >> bit_shifts) & 1).bool().reshape(n, 1968)
+        else:
+            masks_np = np.unpackbits(packed_np, axis=1, bitorder="little").astype(np.bool_)
+            masks_t = torch.as_tensor(masks_np, dtype=torch.bool, device=device)
         return (
             torch.as_tensor(tok_np, dtype=torch.long, device=device),
-            torch.as_tensor(masks_np, dtype=torch.bool, device=device),
+            masks_t,
             torch.as_tensor(self.labels[idx], dtype=torch.long, device=device),
             torch.as_tensor(self.values[idx], dtype=torch.float32, device=device),
             torch.as_tensor(self.valids[idx], dtype=torch.float32, device=device),
+            torch.as_tensor(self.pol_weights[idx], dtype=torch.float32, device=device),
         )
+
+
+def build_rl_sparse_batch_np(rl_off: np.ndarray, rl_ids: np.ndarray, rl_pi: np.ndarray, idx: np.ndarray):
+    """Vectorized CSR gather of sparse RL legal masks and policy targets on CPU (1 H2D transfer)."""
+    n_r = len(idx)
+    starts = rl_off[idx]
+    ends = rl_off[idx + 1]
+    lengths = ends - starts
+    mask_np = np.zeros((n_r, 1968), dtype=np.bool_)
+    pi_np = np.zeros((n_r, 1968), dtype=np.float32)
+    total_nnz = int(lengths.sum())
+    if total_nnz > 0:
+        row_ix = np.repeat(np.arange(n_r, dtype=np.int64), lengths)
+        col_ix = np.concatenate([rl_ids[int(a):int(b)] for a, b in zip(starts, ends)]).astype(np.int64, copy=False)
+        vals = np.concatenate([rl_pi[int(a):int(b)] for a, b in zip(starts, ends)])
+        mask_np[row_ix, col_ix] = True
+        pi_np[row_ix, col_ix] = vals
+    return mask_np, pi_np
 
 
 def train_puct32_round(
@@ -610,6 +680,10 @@ def train_puct32_round(
     t0 = time.monotonic()
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_bf16 = device == "cuda"
+    if use_bf16:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    torch.set_float32_matmul_precision("high")
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
 
@@ -618,12 +692,20 @@ def train_puct32_round(
 
     model = load_policy_value(str(best_path), device, use_ema=True).train().requires_grad_(True)
     ema_model = deepcopy(model).eval().requires_grad_(False)
-    anchor_model = load_policy_value(str(anchor_ckpt_path), device, use_ema=True).eval().requires_grad_(False)
+    anchor_raw = load_policy_value(str(anchor_ckpt_path), "cpu", use_ema=True).eval().requires_grad_(False)
+    if use_bf16:
+        anchor_model = FastPolicyValueBF16(anchor_raw).to(device).eval().requires_grad_(False)
+        del anchor_raw
+    else:
+        anchor_model = anchor_raw.to(device)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+    optimizer = build_adamw(model, lr=lr, weight_decay=0.01, decouple_wd=True)
     warmup = max(1, int(0.05 * steps))
     n_r = max(1, int(round(micro_batch * rl_frac)))
     n_a = max(1, micro_batch - n_r)
+    bit_shifts = torch.arange(8, dtype=torch.uint8, device=device) if use_bf16 else None
+    model_params = list(model.parameters())
+    ema_params = list(ema_model.parameters())
 
     snapshots = []
     last_metrics = {}
@@ -638,7 +720,7 @@ def train_puct32_round(
             pg["lr"] = cur_lr
 
         optimizer.zero_grad(set_to_none=True)
-        tot_pol = tot_val = tot_anc = tot_kl = 0.0
+        metrics_t = torch.zeros(4, dtype=torch.float32, device=device)
 
         for _ in range(accum):
             idx = rng.integers(n_rl, size=n_r)
@@ -646,18 +728,14 @@ def train_puct32_round(
             val_r = torch.as_tensor(rl_val[idx], dtype=torch.float32, device=device)
             vld_r = torch.as_tensor(rl_vld[idx], dtype=torch.float32, device=device)
             w_r = torch.as_tensor(rl_w[idx], dtype=torch.float32, device=device)
-            mask_r = torch.zeros((n_r, 1968), dtype=torch.bool, device=device)
-            pi_r = torch.zeros((n_r, 1968), dtype=torch.float32, device=device)
-            for bi, ri in enumerate(idx):
-                a, b = int(rl_off[ri]), int(rl_off[ri + 1])
-                ids = torch.as_tensor(rl_ids[a:b], dtype=torch.long, device=device)
-                mask_r[bi, ids] = True
-                pi_r[bi, ids] = torch.as_tensor(rl_pi[a:b], dtype=torch.float32, device=device)
+            mask_r_np, pi_r_np = build_rl_sparse_batch_np(rl_off, rl_ids, rl_pi, idx)
+            mask_r = torch.as_tensor(mask_r_np, dtype=torch.bool, device=device)
+            pi_r = torch.as_tensor(pi_r_np, dtype=torch.float32, device=device)
 
-            tok_a, mask_a, mv_a, val_a, vld_a = anchor_pool.sample(n_a, rng, device)
+            tok_a, mask_a, mv_a, val_a, vld_a, pw_a = anchor_pool.sample(n_a, rng, device, bit_shifts=bit_shifts)
             tok_all = torch.cat([tok_r, tok_a], dim=0)
 
-            with torch.no_grad(), torch.autocast(device, dtype=torch.bfloat16, enabled=use_bf16):
+            with torch.no_grad():
                 anc_logits_all, _ = anchor_model(tok_all)
             with torch.autocast(device, dtype=torch.bfloat16, enabled=use_bf16):
                 logits_all, pred_val_all = model(tok_all)
@@ -680,38 +758,48 @@ def train_puct32_round(
             val_per = F.binary_cross_entropy_with_logits(val_pred_r, val_r, reduction="none")
             loss_rl_val = (val_per * val_w).sum() / val_w.sum().clamp_min(1.0)
 
-            # 3. Lichess supervised anchor loss (legal-masked policy + valid value)
+            # 3. Lichess supervised anchor loss (legal-masked, dead-lost-filtered policy + valid value)
             logp_a = logits_a.masked_fill(~mask_a, -1e9).log_softmax(-1)
-            loss_anc_pol = F.nll_loss(logp_a, mv_a)
+            anc_ce_per = F.nll_loss(logp_a, mv_a, reduction="none")
+            loss_anc_pol = (anc_ce_per * pw_a).sum() / pw_a.sum().clamp_min(1.0)
             val_per_a = F.binary_cross_entropy_with_logits(val_pred_a, val_a, reduction="none")
             loss_anc_val = (val_per_a * vld_a).sum() / vld_a.sum().clamp_min(1.0)
             loss_anc = loss_anc_pol + 0.5 * loss_anc_val
 
-            # 4. Legal-masked KL anchor on both RL and Lichess states
+            # 4. Legal-masked KL anchor on both RL and playable Lichess states
             with torch.no_grad():
                 anc_logp_r = anc_logits_r.masked_fill(~mask_r, -1e9).log_softmax(-1)
                 anc_p_r = anc_logp_r.exp()
                 anc_logp_a = anc_logits_a.masked_fill(~mask_a, -1e9).log_softmax(-1)
                 anc_p_a = anc_logp_a.exp()
             kl_r = (anc_p_r * (anc_logp_r - logp_r)).sum(-1).mean()
-            kl_a = (anc_p_a * (anc_logp_a - logp_a)).sum(-1).mean()
+            kl_a_per = (anc_p_a * (anc_logp_a - logp_a)).sum(-1)
+            kl_a_mask = (pw_a > 0.0).float()
+            kl_a = (kl_a_per * kl_a_mask).sum() / kl_a_mask.sum().clamp_min(1.0)
             loss_kl = 0.5 * (kl_r + kl_a)
 
             loss = (loss_rl_pol + value_weight * loss_rl_val + anchor_weight * loss_anc + kl_weight * loss_kl) / accum
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Nonfinite loss at step {step}")
             loss.backward()
 
-            tot_pol += float(loss_rl_pol.detach()) / accum
-            tot_val += float(loss_rl_val.detach()) / accum
-            tot_anc += float(loss_anc_pol.detach()) / accum
-            tot_kl += float(loss_kl.detach()) / accum
+            with torch.no_grad():
+                metrics_t[0] += loss_rl_pol.detach() / accum
+                metrics_t[1] += loss_rl_val.detach() / accum
+                metrics_t[2] += loss_anc_pol.detach() / accum
+                metrics_t[3] += loss_kl.detach() / accum
 
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        torch.nn.utils.clip_grad_norm_(model_params, 1.0, error_if_nonfinite=True)
         optimizer.step()
         with torch.no_grad():
-            for ep, mp in zip(ema_model.parameters(), model.parameters()):
-                ep.mul_(ema_decay).add_(mp, alpha=1.0 - ema_decay)
+            if use_bf16:
+                torch._foreach_lerp_(ema_params, model_params, 1.0 - ema_decay)
+            else:
+                for ep, mp in zip(ema_params, model_params):
+                    ep.mul_(ema_decay).add_(mp, alpha=1.0 - ema_decay)
+
+        m_cpu = metrics_t.cpu().numpy()
+        tot_pol, tot_val, tot_anc, tot_kl = float(m_cpu[0]), float(m_cpu[1]), float(m_cpu[2]), float(m_cpu[3])
+        if not all(math.isfinite(x) for x in (tot_pol, tot_val, tot_anc, tot_kl)):
+            raise RuntimeError(f"Nonfinite loss at step {step}")
 
         last_metrics = dict(
             step=step,
@@ -820,9 +908,10 @@ def _eval_vs_sf(
                             c_puct=1.5,
                             noise=0.0,
                             fpu_reduction=0.10,
+                            return_best=True,
                         )
-                        for i, (legal, pi) in zip(our_active, res):
-                            boards[i].push(legal[int(pi.argmax())][0])
+                        for i, (legal, _pi, best_idx) in zip(our_active, res):
+                            boards[i].push(legal[int(best_idx)][0])
                     else:
                         preds = infer([boards[i] for i in our_active])
                         for i, (legal, prior, _) in zip(our_active, preds):
@@ -895,13 +984,13 @@ def _eval_h2h_puct(
         if not c_idx and not b_idx:
             break
         if c_idx:
-            res = search([boards[i] for i in c_idx], infer_cand, simulations=simulations, c_puct=1.5, noise=0.0, fpu_reduction=0.10)
-            for i, (legal, pi) in zip(c_idx, res):
-                boards[i].push(legal[int(pi.argmax())][0])
+            res = search([boards[i] for i in c_idx], infer_cand, simulations=simulations, c_puct=1.5, noise=0.0, fpu_reduction=0.10, return_best=True)
+            for i, (legal, _pi, best_idx) in zip(c_idx, res):
+                boards[i].push(legal[int(best_idx)][0])
         if b_idx:
-            res = search([boards[i] for i in b_idx], infer_best, simulations=simulations, c_puct=1.5, noise=0.0, fpu_reduction=0.10)
-            for i, (legal, pi) in zip(b_idx, res):
-                boards[i].push(legal[int(pi.argmax())][0])
+            res = search([boards[i] for i in b_idx], infer_best, simulations=simulations, c_puct=1.5, noise=0.0, fpu_reduction=0.10, return_best=True)
+            for i, (legal, _pi, best_idx) in zip(b_idx, res):
+                boards[i].push(legal[int(best_idx)][0])
 
     scores = []
     for b, col in zip(boards, cand_colors):

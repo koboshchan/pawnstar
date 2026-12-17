@@ -37,7 +37,7 @@ from preprocess.core import MOVE_ID
 from training.data import policy_weights
 from training.fast_cuda import FastPolicyValueBF16
 from training.legal import packed_mask_from_tokens
-from training.model import CONFIGS, Config, PolicyValue, build_adamw
+from training.model import CONFIGS, Config, PolicyValue, build_adamw, load_adamw_state
 
 
 def fast_packed_legal_mask(tokens_row: np.ndarray) -> np.ndarray:
@@ -347,6 +347,24 @@ def update_cpu_ema(ema_state: dict[str, torch.Tensor], model: PolicyValue, decay
             torch._foreach_lerp_(existing_ema, existing_src, 1.0 - decay)
 
 
+def resolve_resume_schedule_start(
+    saved_schedule_start: int,
+    resumed_step: int,
+    warm_restart: bool = False,
+    warm_restart_min_step: int = 0,
+) -> tuple[int, bool]:
+    """Determine (schedule_start, did_warm_restart) when resuming from latest.pt.
+
+    When `warm_restart` is enabled, resets `schedule_start = resumed_step` (restarting warmup +
+    cosine LR while keeping AdamW optimizer state). If `warm_restart_min_step > 0`, only triggers
+    when `saved_schedule_start < warm_restart_min_step` so subsequent Colab reconnects continue
+    smoothly along the restarted cosine curve instead of re-spiking LR.
+    """
+    if warm_restart and (warm_restart_min_step <= 0 or saved_schedule_start < warm_restart_min_step):
+        return int(resumed_step), True
+    return int(saved_schedule_start), False
+
+
 def save_ckpt(
     path: Path,
     model: PolicyValue,
@@ -404,6 +422,10 @@ def main():
     ap.add_argument("--lr", type=float, default=1.5e-4)
     ap.add_argument("--min-lr", type=float, default=1.5e-5)
     ap.add_argument("--warmup-steps", type=int, default=500)
+    ap.add_argument("--warm-restart", action=argparse.BooleanOptionalAction, default=False,
+                    help="On resume, restart warmup + cosine LR at current step while keeping AdamW optimizer state")
+    ap.add_argument("--warm-restart-min-step", type=int, default=0,
+                    help="If >0, only trigger --warm-restart when saved schedule_start < this step (reconnect-safe)")
     ap.add_argument("--weight-decay", type=float, default=0.05)
     ap.add_argument("--decouple-wd", action=argparse.BooleanOptionalAction, default=True,
                     help="Exclude LayerNorm, biases, and embeddings from AdamW weight decay on fresh/upgraded schedules")
@@ -474,13 +496,26 @@ def main():
             opt_state = ck.get("optimizer")
             optimizer = build_adamw(
                 model, lr=args.lr, weight_decay=args.weight_decay,
-                betas=(0.9, 0.95), decouple_wd=args.decouple_wd, ref_opt_state=opt_state,
+                betas=(0.9, 0.95), decouple_wd=args.decouple_wd,
             )
-            if opt_state is not None:
-                optimizer.load_state_dict(opt_state)
+            load_adamw_state(optimizer, model, opt_state, args.weight_decay)
             ema_state = {k: v.float().clone() for k, v in ck.get("ema", ck["model"]).items()}
-            schedule_start = int(ck.get("schedule_start", 0))
-            note = f"restored masked optimizer + schedule (eff_bs={eff_bs}, shard_cursor={start_shard_cursor}/{total_shards_on_disk})"
+            saved_sched = int(ck.get("schedule_start", 0))
+            schedule_start, did_wr = resolve_resume_schedule_start(
+                saved_sched,
+                step,
+                warm_restart=args.warm_restart,
+                warm_restart_min_step=args.warm_restart_min_step,
+            )
+            sched_str = (
+                f"WARM-RESTART schedule_start {saved_sched:,}->{schedule_start:,}"
+                if did_wr
+                else f"schedule_start={schedule_start:,}"
+            )
+            note = (
+                f"restored masked optimizer + {sched_str} "
+                f"(eff_bs={eff_bs}, shard_cursor={start_shard_cursor}/{total_shards_on_disk})"
+            )
         else:
             src_w = ck.get("ema", ck["model"])
             model.load_state_dict(src_w)

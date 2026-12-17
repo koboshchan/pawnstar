@@ -3,7 +3,7 @@ import numpy as np
 import torch
 import pytest
 from training.legal import mask_from_tokens
-from training.model import Config, PolicyValue
+from training.model import Config, PolicyValue, build_adamw, load_adamw_state
 from training.play import encode_board
 from training.train_large import (
     _raw_batch_iterator,
@@ -11,6 +11,7 @@ from training.train_large import (
     compute_policy_keep_mask,
     eval_val_with_ema,
     fast_packed_legal_mask,
+    resolve_resume_schedule_start,
     unpack_legal_masks,
     unpack_legal_masks_gpu,
     update_cpu_ema,
@@ -117,4 +118,49 @@ def test_gpu_unpack_and_ema_and_shard_cursor_resume(tmp_path):
     assert seen_first_half.isdisjoint(seen_second_half)
     assert seen_first_half | seen_second_half == set(range(8))
     assert ep2 == 1 and cur2 == 0
+
+
+def test_warm_restart_schedule_and_legacy_adamw_moment_migration():
+    # 1. Reconnect-idempotent warm-restart schedule_start resolution
+    # First resume at step 330,000 from old schedule_start=182,500 (< 250,000) triggers warm restart:
+    s1, wr1 = resolve_resume_schedule_start(182500, 330000, warm_restart=True, warm_restart_min_step=250000)
+    assert (s1, wr1) == (330000, True)
+    # Later Colab reconnect at step 410,000 from saved schedule_start=330,000 (>= 250,000) preserves 330,000:
+    s2, wr2 = resolve_resume_schedule_start(330000, 410000, warm_restart=True, warm_restart_min_step=250000)
+    assert (s2, wr2) == (330000, False)
+    # Unconditional warm-restart (min_step=0) always restarts at resumed step:
+    s3, wr3 = resolve_resume_schedule_start(330000, 410000, warm_restart=True, warm_restart_min_step=0)
+    assert (s3, wr3) == (410000, True)
+    # Disabled warm-restart preserves saved schedule_start:
+    s4, wr4 = resolve_resume_schedule_start(182500, 330000, warm_restart=False, warm_restart_min_step=250000)
+    assert (s4, wr4) == (182500, False)
+
+    # 2. Migrating a legacy 1-group AdamW state_dict into 2-group decoupled AdamW preserves all moments
+    torch.manual_seed(7)
+    m_old = PolicyValue(Config(width=32, layers=1, heads=2))
+    legacy_opt = torch.optim.AdamW(m_old.parameters(), lr=3e-5, betas=(0.9, 0.95), weight_decay=0.05)
+    x = torch.ones((2, 69), dtype=torch.long)
+    lg, vp = m_old(x)
+    (lg.sum() + vp.sum()).backward()
+    legacy_opt.step()
+    legacy_sd = legacy_opt.state_dict()
+    orig_pos_exp_avg = legacy_opt.state[m_old.position]["exp_avg"].detach().clone()
+    orig_pol_exp_avg = legacy_opt.state[m_old.policy.weight]["exp_avg"].detach().clone()
+
+    m_new = PolicyValue(Config(width=32, layers=1, heads=2))
+    m_new.load_state_dict(m_old.state_dict())
+    decoupled_opt = build_adamw(m_new, lr=1e-4, weight_decay=0.05, betas=(0.9, 0.95), decouple_wd=True)
+    assert len(decoupled_opt.param_groups) == 2
+    load_adamw_state(decoupled_opt, m_new, legacy_sd, weight_decay=0.05)
+
+    assert decoupled_opt.param_groups[0]["weight_decay"] == pytest.approx(0.05)
+    assert decoupled_opt.param_groups[1]["weight_decay"] == pytest.approx(0.0)
+    assert torch.allclose(decoupled_opt.state[m_new.position]["exp_avg"], orig_pos_exp_avg)
+    assert torch.allclose(decoupled_opt.state[m_new.policy.weight]["exp_avg"], orig_pol_exp_avg)
+    # Verify a subsequent optimizer step succeeds cleanly with preserved state
+    decoupled_opt.zero_grad(set_to_none=True)
+    lg2, vp2 = m_new(x)
+    (lg2.sum() + vp2.sum()).backward()
+    decoupled_opt.step()
+    assert int(decoupled_opt.state[m_new.policy.weight]["step"].item()) == 2
 
